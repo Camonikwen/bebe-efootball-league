@@ -1,0 +1,185 @@
+let currentMatch = null;
+let pollInterval = null;
+let proceedTimer = null;
+let matchTimer = null;
+
+async function loadUser() {
+    const res = await fetch('/api/me');
+    const user = await res.json();
+    
+    document.getElementById('userInfo').textContent = user.username;
+    document.getElementById('playerCard').innerHTML = `
+        <div class="username">${user.username}</div>
+        <div class="rating">${user.rating}</div>
+        <div class="division">Division ${user.division}</div>
+        <div class="stats">
+            <span>${user.wins}W</span>
+            <span>${user.draws}D</span>
+            <span>${user.losses}L</span>
+            <span>Streak: ${user.win_streak}</span>
+        </div>
+    `;
+}
+
+async function loadLeaderboard() {
+    const res = await fetch('/api/leaderboard');
+    const players = await res.json();
+    
+    document.getElementById('leaderboard').innerHTML = players.map(p => `
+        <div class="leaderboard-row">
+            <div class="rank">${p.rank}</div>
+            <div class="name">${p.username}</div>
+            <div class="division">Div ${p.division}</div>
+            <div class="rating">${p.rating}</div>
+        </div>
+    `).join('');
+}
+
+async function checkQueue() {
+    const res = await fetch('/api/queue/status');
+    const data = await res.json();
+    
+    if (data.match) {
+        showMatch(data.match);
+    } else if (data.in_queue) {
+        showQueue();
+    } else {
+        hideAll();
+    }
+}
+
+function showQueue() {
+    document.getElementById('queueBtn').style.display = 'none';
+    document.getElementById('leaveBtn').style.display = 'block';
+    document.getElementById('queueStatus').style.display = 'block';
+    document.getElementById('matchPanel').style.display = 'none';
+    
+    fetch('/api/tips').then(r => r.json()).then(d => {
+        document.getElementById('tipText').textContent = d.tip;
+    });
+}
+
+function showMatch(match) {
+    currentMatch = match;
+    document.getElementById('queueBtn').style.display = 'none';
+    document.getElementById('leaveBtn').style.display = 'none';
+    document.getElementById('queueStatus').style.display = 'none';
+    document.getElementById('matchPanel').style.display = 'block';
+    
+    if (match.status === 'pending' || match.status === 'proceeding') {
+        document.getElementById('proceedPanel').style.display = 'block';
+        document.getElementById('chatPanel').style.display = 'none';
+        startProceedTimer();
+    } else if (match.status === 'active') {
+        document.getElementById('proceedPanel').style.display = 'none';
+        document.getElementById('chatPanel').style.display = 'block';
+        
+        const notice = match.code_sender 
+            ? 'You are sending the code. Create a Friend Match and paste the code here.'
+            : 'Waiting for opponent to send the code.';
+        document.getElementById('codeNotice').textContent = notice;
+        
+        startMatchTimer();
+        loadMessages();
+    }
+}
+
+function hideAll() {
+    document.getElementById('queueBtn').style.display = 'block';
+    document.getElementById('leaveBtn').style.display = 'none';
+    document.getElementById('queueStatus').style.display = 'none';
+    document.getElementById('matchPanel').style.display = 'none';
+    clearInterval(proceedTimer);
+    clearInterval(matchTimer);
+}
+
+function startProceedTimer() {
+    let time = 6;
+    document.getElementById('proceedTimer').textContent = time;
+    
+    clearInterval(proceedTimer);
+    proceedTimer = setInterval(() => {
+        time--;
+        document.getElementById('proceedTimer').textContent = time;
+        if (time <= 0) {
+            clearInterval(proceedTimer);
+            // Timer expired, go back to queue
+            hideAll();
+        }
+    }, 1000);
+}
+
+function startMatchTimer() {
+    let time = 20 * 60;
+    
+    clearInterval(matchTimer);
+    matchTimer = setInterval(() => {
+        time--;
+        const mins = Math.floor(time / 60);
+        const secs = time % 60;
+        document.getElementById('matchTimer').textContent = 
+            `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+        
+        if (time <= 0) {
+            clearInterval(matchTimer);
+        }
+    }, 1000);
+}
+
+async function loadMessages() {
+    if (!currentMatch) return;
+    
+    const res = await fetch(`/api/match/${currentMatch.id}/messages`);
+    const messages = await res.json();
+    
+    document.getElementById('chatMessages').innerHTML = messages.map(m => `
+        <div class="chat-message ${m.is_system ? 'system' : ''}">
+            <strong>${m.username}:</strong> ${m.message}
+        </div>
+    `).join('');
+    
+    const chat = document.getElementById('chatMessages');
+    chat.scrollTop = chat.scrollHeight;
+}
+
+document.getElementById('queueBtn').onclick = async () => {
+    await fetch('/api/queue', { method: 'POST' });
+    checkQueue();
+};
+
+document.getElementById('leaveBtn').onclick = async () => {
+    await fetch('/api/queue', { method: 'DELETE' });
+    checkQueue();
+};
+
+document.getElementById('proceedBtn').onclick = async () => {
+    if (!currentMatch) return;
+    await fetch(`/api/match/${currentMatch.id}/proceed`, { method: 'POST' });
+    clearInterval(proceedTimer);
+};
+
+document.getElementById('sendBtn').onclick = async () => {
+    const input = document.getElementById('chatInput');
+    const message = input.value.trim();
+    if (!message || !currentMatch) return;
+    
+    await fetch(`/api/match/${currentMatch.id}/messages`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ message })
+    });
+    
+    input.value = '';
+    loadMessages();
+};
+
+document.getElementById('chatInput').onkeypress = (e) => {
+    if (e.key === 'Enter') {
+        document.getElementById('sendBtn').click();
+    }
+};
+
+loadUser();
+loadLeaderboard();
+checkQueue();
+pollInterval = setInterval(checkQueue, 3000);

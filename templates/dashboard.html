@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dashboard - Bebe League</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="app">
+        <header class="header">
+            <div class="logo">Bebe League</div>
+            <div class="user-info" id="userInfo"></div>
+            <a href="/logout" class="btn btn-small">Logout</a>
+        </header>
+        
+        <main class="main">
+            <div class="player-card" id="playerCard"></div>
+            
+            <div class="actions">
+                <button id="queueBtn" class="btn btn-primary btn-large">Find Match</button>
+                <button id="leaveBtn" class="btn btn-secondary btn-large" style="display:none">Leave Queue</button>
+            </div>
+            
+            <div id="queueStatus" class="queue-status" style="display:none">
+                <div class="spinner"></div>
+                <p>Searching for opponent...</p>
+                <p class="tip" id="tipText"></p>
+            </div>
+            
+            <div id="matchPanel" class="match-panel" style="display:none">
+                <div id="proceedPanel" style="display:none">
+                    <h3>Opponent Found</h3>
+                    <p>Do you want to proceed?</p>
+                    <div class="timer" id="proceedTimer">6</div>
+                    <button id="proceedBtn" class="btn btn-primary">Proceed</button>
+                </div>
+                
+                <div id="chatPanel" style="display:none">
+                    <div class="match-header">
+                        <h3>Match Room</h3>
+                        <div class="match-timer" id="matchTimer">20:00</div>
+                    </div>
+                    <div id="codeNotice" class="code-notice"></div>
+                    <div class="chat-messages" id="chatMessages"></div>
+                    <div class="chat-input">
+                        <input type="text" id="chatInput" placeholder="Type message...">
+                        <button id="sendBtn" class="btn btn-primary">Send</button>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="leaderboard-section">
+                <h3>Leaderboard</h3>
+                <div id="leaderboard" class="leaderboard"></div>
+            </div>
+        </main>
+    </div>
+    
+    <script src="/static/app.js"></script>
+</body>
+</html>

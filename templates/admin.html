@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bebe League — Admin</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <div class="brand">
+        <div class="mark">AD</div>
+        <div>
+          <h1>ADMIN DESK</h1>
+          <p>Complaints, forfeits, live matches</p>
+        </div>
+      </div>
+      <div class="nav">
+        <a class="btn ghost" href="/">Player app</a>
+        <button class="btn ghost" id="refreshBtn" type="button">Refresh</button>
+      </div>
+    </header>
+    <div id="flash"></div>
+
+    <section id="loginCard" class="card">
+      <h2>Admin login</h2>
+      <label>Admin PIN</label>
+      <input id="adminPin" type="password" placeholder="Default 246810 — change this" />
+      <div style="margin-top:12px"><button class="btn gold" id="adminLoginBtn" type="button">Open desk</button></div>
+    </section>
+
+    <section id="desk" class="hidden">
+      <div class="grid cards" id="stats"></div>
+      <div class="grid two" style="margin-top:14px">
+        <div class="card">
+          <h3>Open complaints</h3>
+          <div id="complaints">None.</div>
+        </div>
+        <div class="card">
+          <h3>Queue</h3>
+          <div id="queue">Empty.</div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <h3>Live / pending matches</h3>
+        <div id="live"></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <h3>Recent results</h3>
+        <div id="recent"></div>
+      </div>
+    </section>
+  </div>
+  <script src="/static/admin.js"></script>
+</body>
+</html>

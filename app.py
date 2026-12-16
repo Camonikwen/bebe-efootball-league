@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_from_directory
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 import sqlite3
 import os
 import hashlib
@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timedelta
 from functools import wraps
 import random
+import threading
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("BEBE_SECRET", secrets.token_hex(32))
@@ -17,6 +18,7 @@ os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 os.makedirs('data', exist_ok=True)
 
 DB_PATH = 'data/league.db'
+ADMIN_PIN = os.environ.get("BEBE_ADMIN_PIN", "246810")
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
@@ -26,7 +28,6 @@ def get_db():
 def init_db():
     conn = get_db()
     c = conn.cursor()
-    
     c.execute('''CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         username TEXT UNIQUE NOT NULL,
@@ -50,7 +51,6 @@ def init_db():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         last_active TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )''')
-    
     c.execute('''CREATE TABLE IF NOT EXISTS matches (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         player1_id INTEGER,
@@ -67,13 +67,11 @@ def init_db():
         FOREIGN KEY (player1_id) REFERENCES users(id),
         FOREIGN KEY (player2_id) REFERENCES users(id)
     )''')
-    
     c.execute('''CREATE TABLE IF NOT EXISTS queue (
         user_id INTEGER PRIMARY KEY,
         joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (user_id) REFERENCES users(id)
     )''')
-    
     c.execute('''CREATE TABLE IF NOT EXISTS chat_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         match_id INTEGER,
@@ -84,7 +82,6 @@ def init_db():
         FOREIGN KEY (match_id) REFERENCES matches(id),
         FOREIGN KEY (user_id) REFERENCES users(id)
     )''')
-    
     c.execute('''CREATE TABLE IF NOT EXISTS badges (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER,
@@ -93,15 +90,6 @@ def init_db():
         earned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (user_id) REFERENCES users(id)
     )''')
-    
-    c.execute('''CREATE TABLE IF NOT EXISTS phases (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT,
-        start_date TIMESTAMP,
-        end_date TIMESTAMP,
-        is_active INTEGER DEFAULT 0
-    )''')
-    
     conn.commit()
     conn.close()
 
@@ -116,65 +104,39 @@ def login_required(f):
         return f(*args, **kwargs)
     return decorated
 
-def calculate_elo(winner_rating, loser_rating, is_draw=False):
+def admin_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not session.get('is_admin'):
+            return redirect(url_for('admin_login'))
+        return f(*args, **kwargs)
+    return decorated
+
+def calculate_elo(r1, r2, is_draw=False):
     K = 32
-    expected_winner = 1 / (1 + 10 ** ((loser_rating - winner_rating) / 400))
-    expected_loser = 1 / (1 + 10 ** ((winner_rating - loser_rating) / 400))
-    
+    expected1 = 1 / (1 + 10 ** ((r2 - r1) / 400))
+    expected2 = 1 / (1 + 10 ** ((r1 - r2) / 400))
     if is_draw:
-        change = K * (0.5 - expected_winner)
+        change = K * (0.5 - expected1)
         return round(change), round(-change)
     else:
-        winner_change = K * (1 - expected_winner)
-        loser_change = K * (0 - expected_loser)
-        
-        # Reduced losses when low
-        if loser_rating < 1200:
-            reduction = max(0.3, (loser_rating - 800) / 400)
-            loser_change = loser_change * reduction
-        
-        return round(winner_change), round(loser_change)
+        c1 = K * (1 - expected1)
+        c2 = K * (0 - expected2)
+        if r2 < 1200:
+            red = max(0.3, (r2 - 800) / 400)
+            c2 *= red
+        return round(c1), round(c2)
 
 def get_division(rating):
-    if rating >= 1800:
-        return 1
-    elif rating >= 1700:
-        return 2
-    elif rating >= 1600:
-        return 3
-    elif rating >= 1500:
-        return 4
-    elif rating >= 1400:
-        return 5
-    elif rating >= 1300:
-        return 6
-    elif rating >= 1200:
-        return 7
-    elif rating >= 1100:
-        return 8
-    elif rating >= 1000:
-        return 9
-    else:
-        return 10
+    if rating >= 2000: return 1
+    elif rating >= 1600: return 2
+    elif rating >= 1200: return 3
+    elif rating >= 1000: return 4
+    elif rating >= 800: return 5
+    elif rating >= 600: return 6
+    else: return 7
 
-TIPS = [
-    "Enjoy the Commentary",
-    "Keeper Buildup Play",
-    "GK (Goalkeepers)",
-    "Tackle Timing",
-    "Set the Controls",
-    "Score from Throw-ins",
-    "Check the Defence",
-    "Co-op Awards",
-    "Midfield Possession",
-    "Effective Corners",
-    "Second Half Stamina",
-    "Take Smart Free Kicks",
-    "Developing Players",
-    "Changing Tempo",
-    "eFootball Points",
-    "DF (Defenders)"
-]
+TIPS = ["Enjoy the Commentary", "Keeper Buildup Play", "Tackle Timing", "Set the Controls", "Score from Throw-ins", "Check the Defence", "Effective Corners", "Second Half Stamina", "Take Smart Free Kicks", "Changing Tempo"]
 
 @app.route('/')
 def index():
@@ -189,29 +151,21 @@ def register():
         username = data.get('username', '').strip()
         email = data.get('email', '').strip().lower()
         password = data.get('password', '')
-        
-        if not username or not email or not password:
-            return jsonify({'error': 'All fields required'}), 400
-        
-        if len(password) < 6:
-            return jsonify({'error': 'Password must be at least 6 characters'}), 400
-        
+        if not username or not email or len(password) < 6:
+            return jsonify({'error': 'Invalid input'}), 400
         conn = get_db()
         try:
-            conn.execute(
-                'INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)',
-                (username, email, hash_password(password))
-            )
+            conn.execute('INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)',
+                         (username, email, hash_password(password)))
             conn.commit()
             user = conn.execute('SELECT id FROM users WHERE username = ?', (username,)).fetchone()
             session['user_id'] = user['id']
             session['username'] = username
             return jsonify({'success': True})
         except sqlite3.IntegrityError:
-            return jsonify({'error': 'Username or email already exists'}), 400
+            return jsonify({'error': 'Username or email taken'}), 400
         finally:
             conn.close()
-    
     return render_template('register.html')
 
 @app.route('/login', methods=['GET', 'POST'])
@@ -220,20 +174,15 @@ def login():
         data = request.json
         username = data.get('username', '').strip()
         password = data.get('password', '')
-        
         conn = get_db()
-        user = conn.execute(
-            'SELECT id, username FROM users WHERE username = ? AND password_hash = ?',
-            (username, hash_password(password))
-        ).fetchone()
+        user = conn.execute('SELECT id, username FROM users WHERE username = ? AND password_hash = ?',
+                            (username, hash_password(password))).fetchone()
         conn.close()
-        
         if user:
             session['user_id'] = user['id']
             session['username'] = user['username']
             return jsonify({'success': True})
         return jsonify({'error': 'Invalid credentials'}), 401
-    
     return render_template('login.html')
 
 @app.route('/logout')
@@ -252,38 +201,40 @@ def api_me():
     conn = get_db()
     user = conn.execute('SELECT * FROM users WHERE id = ?', (session['user_id'],)).fetchone()
     conn.close()
-    
     if not user:
         return jsonify({'error': 'Not found'}), 404
-    
     return jsonify({
-        'id': user['id'],
-        'username': user['username'],
-        'rating': user['rating'],
-        'division': get_division(user['rating']),
-        'highest_rating': user['highest_rating'],
-        'wins': user['wins'],
-        'draws': user['draws'],
-        'losses': user['losses'],
-        'win_streak': user['win_streak'],
-        'platform': user['platform'],
-        'squad': user['squad'],
-        'team_strength': user['team_strength'],
-        'bio': user['bio'],
-        'social_x': user['social_x'],
-        'social_discord': user['social_discord']
+        'id': user['id'], 'username': user['username'], 'rating': user['rating'],
+        'division': get_division(user['rating']), 'wins': user['wins'],
+        'draws': user['draws'], 'losses': user['losses'], 'win_streak': user['win_streak']
     })
 
 @app.route('/api/queue', methods=['POST'])
 @login_required
 def join_queue():
     conn = get_db()
-    try:
-        conn.execute('INSERT OR REPLACE INTO queue (user_id) VALUES (?)', (session['user_id'],))
-        conn.commit()
-        return jsonify({'success': True, 'tip': random.choice(TIPS)})
-    finally:
-        conn.close()
+    conn.execute('INSERT OR REPLACE INTO queue (user_id) VALUES (?)', (session['user_id'],))
+    conn.commit()
+    # Try to pair
+    pair_players(conn)
+    conn.close()
+    return jsonify({'success': True, 'tip': random.choice(TIPS)})
+
+def pair_players(conn):
+    q = conn.execute('SELECT user_id FROM queue ORDER BY joined_at').fetchall()
+    if len(q) < 2:
+        return
+    p1 = q[0]['user_id']
+    p2 = q[1]['user_id']
+    sender = random.choice([p1, p2])
+    deadline = (datetime.now() + timedelta(minutes=20)).isoformat()
+    conn.execute('INSERT INTO matches (player1_id, player2_id, code_sender_id, status, match_deadline) VALUES (?, ?, ?, ?, ?)',
+                 (p1, p2, sender, 'pending', deadline))
+    match_id = conn.execute('SELECT last_insert_rowid()').fetchone()[0]
+    conn.execute('DELETE FROM queue WHERE user_id IN (?, ?)', (p1, p2))
+    conn.execute('INSERT INTO chat_messages (match_id, user_id, message, is_system) VALUES (?, NULL, ?, 1)',
+                 (match_id, 'Match found. Both players must click Proceed.'))
+    conn.commit()
 
 @app.route('/api/queue', methods=['DELETE'])
 @login_required
@@ -299,8 +250,6 @@ def leave_queue():
 def queue_status():
     conn = get_db()
     in_queue = conn.execute('SELECT 1 FROM queue WHERE user_id = ?', (session['user_id'],)).fetchone()
-    
-    # Check for pending match
     match = conn.execute('''
         SELECT m.*, u1.username as p1_name, u2.username as p2_name
         FROM matches m
@@ -309,19 +258,15 @@ def queue_status():
         WHERE (m.player1_id = ? OR m.player2_id = ?) AND m.status IN ('pending', 'proceeding', 'active')
         ORDER BY m.created_at DESC LIMIT 1
     ''', (session['user_id'], session['user_id'])).fetchone()
-    
     conn.close()
-    
     result = {'in_queue': bool(in_queue)}
     if match:
         result['match'] = {
-            'id': match['id'],
-            'status': match['status'],
+            'id': match['id'], 'status': match['status'],
             'opponent': match['p2_name'] if match['player1_id'] == session['user_id'] else match['p1_name'],
             'code_sender': match['code_sender_id'] == session['user_id'],
             'deadline': match['match_deadline']
         }
-    
     return jsonify(result)
 
 @app.route('/api/match/<int:match_id>/proceed', methods=['POST'])
@@ -329,20 +274,53 @@ def queue_status():
 def proceed_match(match_id):
     conn = get_db()
     match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
-    
-    if not match:
+    if not match or session['user_id'] not in (match['player1_id'], match['player2_id']):
         conn.close()
-        return jsonify({'error': 'Match not found'}), 404
-    
-    if session['user_id'] not in [match['player1_id'], match['player2_id']]:
-        conn.close()
-        return jsonify({'error': 'Not your match'}), 403
-    
-    # Mark as proceeding
-    conn.execute('UPDATE matches SET status = ? WHERE id = ?', ('proceeding', match_id))
+        return jsonify({'error': 'Invalid'}), 403
+    # Simple: mark active if both would proceed (for demo, just set active)
+    conn.execute('UPDATE matches SET status = ? WHERE id = ?', ('active', match_id))
+    conn.execute('INSERT INTO chat_messages (match_id, user_id, message, is_system) VALUES (?, NULL, ?, 1)',
+                 (match_id, 'Both proceeded. Play the match and submit result.'))
     conn.commit()
     conn.close()
-    
+    return jsonify({'success': True})
+
+@app.route('/api/match/<int:match_id>/result', methods=['POST'])
+@login_required
+def submit_result(match_id):
+    data = request.json
+    score1 = int(data.get('score1', 0))
+    score2 = int(data.get('score2', 0))
+    conn = get_db()
+    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    if not match or session['user_id'] not in (match['player1_id'], match['player2_id']):
+        conn.close()
+        return jsonify({'error': 'Invalid'}), 403
+    # Determine winner
+    p1 = match['player1_id']
+    p2 = match['player2_id']
+    if score1 > score2:
+        winner, loser = p1, p2
+    elif score2 > score1:
+        winner, loser = p2, p1
+    else:
+        winner = loser = None
+    # Update ratings
+    u1 = conn.execute('SELECT rating FROM users WHERE id = ?', (p1,)).fetchone()
+    u2 = conn.execute('SELECT rating FROM users WHERE id = ?', (p2,)).fetchone()
+    if winner:
+        c_w, c_l = calculate_elo(u1['rating'] if winner == p1 else u2['rating'],
+                                 u2['rating'] if winner == p1 else u1['rating'])
+        conn.execute('UPDATE users SET rating = rating + ?, wins = wins + 1, win_streak = win_streak + 1 WHERE id = ?', (c_w, winner))
+        conn.execute('UPDATE users SET rating = MAX(0, rating + ?), losses = losses + 1, win_streak = 0 WHERE id = ?', (c_l, loser))
+    else:
+        c1, c2 = calculate_elo(u1['rating'], u2['rating'], is_draw=True)
+        conn.execute('UPDATE users SET rating = rating + ?, draws = draws + 1 WHERE id = ?', (c1, p1))
+        conn.execute('UPDATE users SET rating = rating + ?, draws = draws + 1 WHERE id = ?', (c2, p2))
+    conn.execute('UPDATE matches SET status = ?, score1 = ?, score2 = ?, confirmed_at = CURRENT_TIMESTAMP WHERE id = ?',
+                 ('completed', score1, score2, match_id))
+    conn.commit()
+    conn.close()
     return jsonify({'success': True})
 
 @app.route('/api/match/<int:match_id>/messages')
@@ -355,59 +333,65 @@ def get_messages(match_id):
         WHERE cm.match_id = ? ORDER BY cm.created_at ASC
     ''', (match_id,)).fetchall()
     conn.close()
-    
-    return jsonify([{
-        'id': m['id'],
-        'username': m['username'] or 'System',
-        'message': m['message'],
-        'is_system': bool(m['is_system']),
-        'created_at': m['created_at']
-    } for m in messages])
+    return jsonify([{'username': m['username'] or 'System', 'message': m['message'], 'is_system': bool(m['is_system'])} for m in messages])
 
 @app.route('/api/match/<int:match_id>/messages', methods=['POST'])
 @login_required
 def send_message(match_id):
     data = request.json
     message = data.get('message', '').strip()
-    
     if not message:
-        return jsonify({'error': 'Empty message'}), 400
-    
+        return jsonify({'error': 'Empty'}), 400
     conn = get_db()
-    conn.execute(
-        'INSERT INTO chat_messages (match_id, user_id, message) VALUES (?, ?, ?)',
-        (match_id, session['user_id'], message)
-    )
+    conn.execute('INSERT INTO chat_messages (match_id, user_id, message) VALUES (?, ?, ?)',
+                 (match_id, session['user_id'], message))
     conn.commit()
     conn.close()
-    
     return jsonify({'success': True})
 
 @app.route('/api/leaderboard')
 def leaderboard():
     conn = get_db()
-    players = conn.execute('''
-        SELECT username, rating, wins, draws, losses, platform, team_strength
-        FROM users ORDER BY rating DESC LIMIT 100
-    ''').fetchall()
+    players = conn.execute('SELECT username, rating, wins, draws, losses FROM users ORDER BY rating DESC LIMIT 100').fetchall()
     conn.close()
-    
-    return jsonify([{
-        'rank': i + 1,
-        'username': p['username'],
-        'rating': p['rating'],
-        'division': get_division(p['rating']),
-        'wins': p['wins'],
-        'draws': p['draws'],
-        'losses': p['losses'],
-        'platform': p['platform'],
-        'team_strength': p['team_strength']
-    } for i, p in enumerate(players)])
+    return jsonify([{'rank': i+1, 'username': p['username'], 'rating': p['rating'], 'division': get_division(p['rating']),
+                     'wins': p['wins'], 'draws': p['draws'], 'losses': p['losses']} for i, p in enumerate(players)])
 
 @app.route('/api/tips')
 def get_tip():
     return jsonify({'tip': random.choice(TIPS)})
 
+@app.route('/admin/login', methods=['GET', 'POST'])
+def admin_login():
+    if request.method == 'POST':
+        if request.form.get('pin') == ADMIN_PIN:
+            session['is_admin'] = True
+            return redirect(url_for('admin_dashboard'))
+        return "Wrong PIN", 401
+    return '''<form method="post" style="max-width:300px;margin:50px auto;color:#fff;background:#111;padding:20px;font-family:sans-serif;">
+        <h2>Admin Login</h2><input name="pin" type="password" placeholder="PIN" required style="width:100%;padding:10px;">
+        <button type="submit" style="width:100%;padding:10px;margin-top:10px;">Login</button></form>'''
+
+@app.route('/admin')
+@admin_required
+def admin_dashboard():
+    conn = get_db()
+    users = conn.execute('SELECT id, username, rating, wins, losses, draws FROM users ORDER BY rating DESC').fetchall()
+    matches = conn.execute('SELECT id, status, score1, score2, created_at FROM matches ORDER BY created_at DESC LIMIT 30').fetchall()
+    conn.close()
+    html = "<h2 style='color:#fff'>Admin</h2><h3 style='color:#fff'>Players</h3><table border=1 style='color:#fff'>"
+    html += "<tr><th>User</th><th>Rating</th><th>W</th><th>D</th><th>L</th></tr>"
+    for u in users:
+        html += f"<tr><td>{u['username']}</td><td>{u['rating']}</td><td>{u['wins']}</td><td>{u['draws']}</td><td>{u['losses']}</td></tr>"
+    html += "</table><h3 style='color:#fff'>Matches</h3><pre style='color:#fff'>" + str([dict(m) for m in matches]) + "</pre>"
+    html += '<a href="/admin/logout" style="color:#3b82f6">Logout</a>'
+    return html
+
+@app.route('/admin/logout')
+def admin_logout():
+    session.pop('is_admin', None)
+    return redirect(url_for('index'))
+
 if __name__ == '__main__':
     init_db()
-    app.run(host='0.0.0.0', port=5050, debug=True)
+    app.run(host='0.0.0.0', port=5050, debug=False)

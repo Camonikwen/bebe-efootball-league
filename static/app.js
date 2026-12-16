@@ -254,3 +254,10 @@ document.getElementById('disputeBtn')?.addEventListener('click', async () => {
         alert('Dispute raised. Admin will review.');
     }
 });
+
+
+function playSound(name) {
+    const audio = new Audio('/static/sounds/' + name + '.mp3');
+    audio.volume = 0.5;
+    audio.play().catch(() => {});
+}

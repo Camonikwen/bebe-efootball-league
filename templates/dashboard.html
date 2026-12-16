@@ -94,14 +94,14 @@
         <div id="proceedPanel">
             <h3>Opponent found</h3>
             <div id="beforeProceed">
-                <p>Their name and rating stay hidden until you press Proceed.</p>
+                <p id="proceedNote">Their name and rating stay hidden until you press Proceed.</p>
                 <button id="proceedBtn">Proceed</button>
             </div>
             <div id="afterProceed" class="hidden">
                 <div id="peekBox"></div>
                 <p style="margin-top:8px;color:#94a3b8;">Waiting for the other player to press Proceed.</p>
             </div>
-            <p style="margin-top:8px;">Time left: <b id="proceedTimer">15</b>s</p>
+            <p style="margin-top:8px;"><span id="proceedTimeLabel">Time left</span>: <b id="proceedTimer">15</b>s</p>
             <button id="cancelBtn" class="secondary">Cancel</button>
         </div>
 

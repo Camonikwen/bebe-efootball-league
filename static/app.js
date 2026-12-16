@@ -244,8 +244,12 @@ function fillOpponent(match, boxId) {
 function showMatch(match) {
     var key = match.id + ':' + match.status;
     if (key !== lastMatchKey) {
-        if (match.status === 'pending') playSound('matchfound');
+        if (match.status === 'pending' && !match.you_ready) playSound('matchfound');
         lastMatchKey = key;
+        setTimeout(function () {
+            var panel = document.getElementById('matchPanel');
+            if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 60);
     }
     currentMatch = match;
     document.getElementById('queueBtn').classList.add('hidden');
@@ -324,20 +328,23 @@ async function loadMessages() {
 }
 
 async function checkQueue() {
-    var res = await fetch('/api/queue/status');
-    var data = await res.json();
-    if (data.notices && data.notices.length) {
-        data.notices.forEach(function (note) {
-            if (note.indexOf('confirmed') !== -1 || note.indexOf('voided') !== -1) playSound('result');
-            alert(note);
-        });
-        loadUser();
-        loadHistory();
-        loadLeaderboard();
-    }
-    if (data.match) showMatch(data.match);
-    else if (data.in_queue) showQueue();
-    else hideLobby();
+    try {
+        var res = await fetch('/api/queue/status');
+        var data = await res.json();
+        if (!res.ok) return;
+        if (data.match) showMatch(data.match);
+        else if (data.in_queue) showQueue();
+        else hideLobby();
+        if (data.notices && data.notices.length) {
+            data.notices.forEach(function (note) {
+                if (note.indexOf('confirmed') !== -1 || note.indexOf('voided') !== -1) playSound('result');
+                alert(note);
+            });
+            loadUser();
+            loadHistory();
+            loadLeaderboard();
+        }
+    } catch (err) {}
 }
 
 async function rotateTip() {
@@ -393,6 +400,10 @@ document.getElementById('queueBtn').onclick = async function () {
     if (!res.ok) {
         var data = {};
         try { data = await res.json(); } catch (err) {}
+        if (data.match) {
+            showMatch(data.match);
+            return;
+        }
         alert(data.error || 'Could not queue');
         return;
     }
@@ -407,7 +418,37 @@ document.getElementById('leaveBtn').onclick = async function () {
 document.getElementById('proceedBtn').onclick = async function () {
     unlockAudio();
     if (!currentMatch) return;
-    await fetch('/api/match/' + currentMatch.id + '/proceed', { method: 'POST' });
+    var btn = document.getElementById('proceedBtn');
+    btn.disabled = true;
+    btn.textContent = 'Locking in...';
+    var res = await fetch('/api/match/' + currentMatch.id + '/proceed', { method: 'POST' });
+    var data = {};
+    try { data = await res.json(); } catch (err) {}
+    btn.disabled = false;
+    btn.textContent = 'Proceed';
+    if (!res.ok) {
+        alert(data.error || 'Too late. You are back in the lobby.');
+        checkQueue();
+        return;
+    }
+    if (data.match) showMatch(data.match);
+    else checkQueue();
+};
+
+document.getElementById('cancelBtn').onclick = async function () {
+    if (!currentMatch || currentMatch.status !== 'pending') return;
+    var btn = document.getElementById('cancelBtn');
+    btn.disabled = true;
+    var res = await fetch('/api/match/' + currentMatch.id + '/cancel', { method: 'POST' });
+    var data = {};
+    try { data = await res.json(); } catch (err) {}
+    btn.disabled = false;
+    if (!res.ok) {
+        alert(data.error || 'Could not cancel');
+        checkQueue();
+        return;
+    }
+    currentMatch = null;
     checkQueue();
 };
 
@@ -521,3 +562,10 @@ updateCountdown();
 pollTimer = setInterval(checkQueue, 3000);
 setInterval(updateCountdown, 15000);
 setInterval(rotateTip, 8000);
+setInterval(function () {
+    if (!currentMatch || currentMatch.status !== 'pending') return;
+    var node = document.getElementById('proceedTimer');
+    if (!node) return;
+    var left = parseInt(node.textContent, 10);
+    if (left > 0) node.textContent = String(left - 1);
+}, 1000);

@@ -43,9 +43,15 @@ def get_db():
     return conn
 
 def add_col(conn, table, col, decl):
-    have = [r['name'] for r in conn.execute('PRAGMA table_info(%s)' % table).fetchall()]
+    try:
+        have = [r['name'] for r in conn.execute('PRAGMA table_info(%s)' % table).fetchall()]
+    except sqlite3.OperationalError:
+        return
     if col not in have:
-        conn.execute('ALTER TABLE %s ADD COLUMN %s %s' % (table, col, decl))
+        try:
+            conn.execute('ALTER TABLE %s ADD COLUMN %s %s' % (table, col, decl))
+        except sqlite3.OperationalError:
+            pass
 
 def init_db():
     conn = get_db()
@@ -69,6 +75,8 @@ def init_db():
     conn.execute('''CREATE TABLE IF NOT EXISTS badges (
         id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, code TEXT, label TEXT,
         awarded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, code))''')
+    add_col(conn, 'badges', 'code', 'TEXT')
+    add_col(conn, 'badges', 'label', 'TEXT')
     conn.execute('''CREATE TABLE IF NOT EXISTS notices (
         id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, text TEXT,
         seen INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
@@ -107,6 +115,7 @@ def init_db():
         user_id INTEGER, skip_id INTEGER, until_at TEXT,
         PRIMARY KEY (user_id, skip_id))''')
     conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('phase', 'Phase 1')")
+    conn.execute('UPDATE users SET rating = 1200 WHERE rating IS NULL')
     conn.commit()
     conn.close()
 
@@ -174,6 +183,10 @@ def snapshot_phase(conn, phase):
             (phase, i, p['id'], p['username'], p['rating'], p['wins'], p['draws'], p['losses']))
 
 def get_division(rating):
+    try:
+        rating = int(rating)
+    except (TypeError, ValueError):
+        rating = 1200
     if rating >= 2000: return 1
     if rating >= 1600: return 2
     if rating >= 1200: return 3
@@ -200,25 +213,29 @@ def elo_delta(my, opp, score):
     return change
 
 def award(conn, uid, code, label):
-    conn.execute('INSERT OR IGNORE INTO badges (user_id, code, label) VALUES (?, ?, ?)', (uid, code, label))
+    try:
+        conn.execute('INSERT OR IGNORE INTO badges (user_id, code, label) VALUES (?, ?, ?)', (uid, code, label))
+    except sqlite3.OperationalError:
+        return
 
 def refresh_badges(conn, uid):
     u = conn.execute('SELECT * FROM users WHERE id = ?', (uid,)).fetchone()
     if not u:
         return
+    keys = u.keys()
     for n in (10, 15, 30, 50, 100):
         if (u['wins'] or 0) >= n:
             award(conn, uid, 'wins_%s' % n, '%s wins' % n)
     for n in (3, 5, 10, 15):
         if (u['win_streak'] or 0) >= n:
             award(conn, uid, 'streak_%s' % n, '%s win streak' % n)
-    sheets = u['clean_sheets'] or 0
+    sheets = (u['clean_sheets'] or 0) if 'clean_sheets' in keys else 0
     for n in (3, 5, 10):
         if sheets >= n:
             award(conn, uid, 'sheets_%s' % n, '%s clean sheets' % n)
-    div = get_division(u['rating'])
-    peak = u['peak_division'] if u['peak_division'] else div
-    if div < peak:
+    div = get_division(u['rating'] if 'rating' in keys else 1200)
+    peak = u['peak_division'] if 'peak_division' in keys and u['peak_division'] else div
+    if div < peak and 'peak_division' in keys:
         peak = div
         conn.execute('UPDATE users SET peak_division = ? WHERE id = ?', (peak, uid))
     for d in (3, 2, 1):
@@ -226,8 +243,11 @@ def refresh_badges(conn, uid):
             award(conn, uid, 'div_%s' % d, 'Division %s' % d)
 
 def user_badges(conn, uid):
-    rows = conn.execute('SELECT label FROM badges WHERE user_id = ? ORDER BY id', (uid,)).fetchall()
-    return [r['label'] for r in rows]
+    try:
+        rows = conn.execute('SELECT label FROM badges WHERE user_id = ? ORDER BY id', (uid,)).fetchall()
+        return [r['label'] for r in rows if r['label']]
+    except sqlite3.OperationalError:
+        return []
 
 def notify(conn, uid, text):
     conn.execute('INSERT INTO notices (user_id, text) VALUES (?, ?)', (uid, text))
@@ -246,21 +266,23 @@ def apply_scores(conn, match):
         return
     p1 = conn.execute('SELECT * FROM users WHERE id = ?', (match['player1_id'],)).fetchone()
     p2 = conn.execute('SELECT * FROM users WHERE id = ?', (match['player2_id'],)).fetchone()
+    r1 = p1['rating'] or 1200
+    r2 = p2['rating'] or 1200
     s1 = match['score1'] or 0
     s2 = match['score2'] or 0
     if s1 > s2:
-        d1, d2 = elo_delta(p1['rating'], p2['rating'], 1), elo_delta(p2['rating'], p1['rating'], 0)
+        d1, d2 = elo_delta(r1, r2, 1), elo_delta(r2, r1, 0)
         outcome = 'win'
     elif s2 > s1:
-        d1, d2 = elo_delta(p1['rating'], p2['rating'], 0), elo_delta(p2['rating'], p1['rating'], 1)
+        d1, d2 = elo_delta(r1, r2, 0), elo_delta(r2, r1, 1)
         outcome = 'loss'
     else:
-        d1, d2 = elo_delta(p1['rating'], p2['rating'], 0.5), elo_delta(p2['rating'], p1['rating'], 0.5)
+        d1, d2 = elo_delta(r1, r2, 0.5), elo_delta(r2, r1, 0.5)
         outcome = 'draw'
-    new1 = max(1, p1['rating'] + d1)
-    new2 = max(1, p2['rating'] + d2)
-    d1 = new1 - p1['rating']
-    d2 = new2 - p2['rating']
+    new1 = max(1, r1 + d1)
+    new2 = max(1, r2 + d2)
+    d1 = new1 - r1
+    d2 = new2 - r2
     if outcome == 'win':
         conn.execute('UPDATE users SET rating = ?, wins = wins + 1, win_streak = win_streak + 1 WHERE id = ?', (new1, p1['id']))
         conn.execute('UPDATE users SET rating = ?, losses = losses + 1, win_streak = 0 WHERE id = ?', (new2, p2['id']))
@@ -372,12 +394,12 @@ def save_image(file_storage, prefix):
 def public_user(conn, u, include_private=False):
     data = {
         'username': u['username'],
-        'rating': u['rating'],
+        'rating': u['rating'] or 1200,
         'division': get_division(u['rating']),
         'social_x': u['social_x'] or '',
         'social_tiktok': (u['social_tiktok'] or '') if 'social_tiktok' in u.keys() else '',
         'social_whatsapp': (u['social_whatsapp'] or '') if 'social_whatsapp' in u.keys() else '',
-        'squad': ('/media/' + u['squad_image']) if u['squad_image'] else '',
+        'squad': ('/media/' + u['squad_image']) if ('squad_image' in u.keys() and u['squad_image']) else '',
         'badges': user_badges(conn, u['id']),
     }
     if include_private:
@@ -385,7 +407,7 @@ def public_user(conn, u, include_private=False):
         data.update({
             'wins': u['wins'], 'draws': u['draws'], 'losses': u['losses'],
             'win_streak': u['win_streak'],
-            'clean_sheets': u['clean_sheets'] or 0,
+        'clean_sheets': (u['clean_sheets'] or 0) if 'clean_sheets' in u.keys() else 0,
             'win_rate': round(100.0 * (u['wins'] or 0) / played, 1) if played else 0,
         })
     return data
@@ -452,7 +474,9 @@ def match_payload(conn, match, uid):
         my_rating = match['p2_rating']
         your_score, opp_score = match['score2'], match['score1']
     opp_id = match['player2_id'] if is_p1 else match['player1_id']
-    you_send = my_rating > opp_rating or (my_rating == opp_rating and (is_p1))
+    my_rating = my_rating or 1200
+    opp_rating = opp_rating or 1200
+    you_send = my_rating > opp_rating or (my_rating == opp_rating and is_p1)
     if my_rating == opp_rating:
         you_send = match['player1_id'] == uid
     elif my_rating > opp_rating:
@@ -527,7 +551,7 @@ def register():
             return jsonify({'error': 'Invalid input'}), 400
         conn = get_db()
         try:
-            conn.execute('INSERT INTO users (username, email, password_hash, peak_division) VALUES (?, ?, ?, 3)',
+            conn.execute('INSERT INTO users (username, email, password_hash, peak_division, rating) VALUES (?, ?, ?, 3, 1200)',
                          (username, email, hash_password(password)))
             conn.commit()
             user = conn.execute('SELECT id FROM users WHERE username = ?', (username,)).fetchone()
@@ -700,7 +724,7 @@ def try_pair(conn, uid):
         usable.append(row)
     if not usable:
         return None
-    opp = min(usable, key=lambda r: (-(r['priority'] or 0), abs(r['rating'] - me['rating']), r['user_id']))
+    opp = min(usable, key=lambda r: (-(r['priority'] or 0), abs((r['rating'] or 1200) - (me['rating'] or 1200)), r['user_id']))
     opp_id = opp['user_id']
     if open_match_for(conn, uid) or open_match_for(conn, opp_id):
         return None
@@ -798,68 +822,71 @@ def queue_status():
 @login_required
 def proceed_match(match_id):
     conn = get_db()
-    conn.isolation_level = None
     uid = session['user_id']
     try:
-        conn.execute('BEGIN IMMEDIATE')
+        if conn.in_transaction:
+            conn.commit()
         match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
         if not match or uid not in (match['player1_id'], match['player2_id']):
-            conn.execute('ROLLBACK')
             conn.close()
             return jsonify({'error': 'Not your match'}), 403
-        if match['status'] != 'pending':
-            fresh = open_match_for(conn, uid)
-            payload = match_payload(conn, fresh, uid) if fresh else None
-            conn.execute('COMMIT')
-            conn.close()
-            if payload:
-                return jsonify({'success': True, 'match': payload})
-            return jsonify({'error': 'Match is no longer waiting'}), 400
-        deadline = (datetime.now() + timedelta(minutes=20)).isoformat(timespec='seconds')
-        conn.execute('''UPDATE matches SET
-            player1_ready = CASE WHEN player1_id = ? THEN 1 ELSE player1_ready END,
-            player2_ready = CASE WHEN player2_id = ? THEN 1 ELSE player2_ready END,
-            status = CASE
-                WHEN (player1_id = ? AND player2_ready = 1) OR (player2_id = ? AND player1_ready = 1)
-                THEN 'active' ELSE status END,
-            match_deadline = CASE
-                WHEN (player1_id = ? AND player2_ready = 1) OR (player2_id = ? AND player1_ready = 1)
-                THEN ? ELSE match_deadline END
-            WHERE id = ? AND status = 'pending' ''',
-            (uid, uid, uid, uid, uid, uid, deadline, match_id))
-        match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
-        opened = match['status'] == 'active'
-        if not opened and seconds_until(match['proceed_deadline']) <= 0:
-            extra = (datetime.now() + timedelta(seconds=20)).isoformat(timespec='seconds')
-            conn.execute("UPDATE matches SET proceed_deadline = ? WHERE id = ? AND status = 'pending'", (extra, match_id))
-        conn.execute('COMMIT')
-        if opened:
+        if match['status'] == 'pending':
+            deadline = (datetime.now() + timedelta(minutes=20)).isoformat(timespec='seconds')
+            conn.execute('''UPDATE matches SET
+                player1_ready = CASE WHEN player1_id = ? THEN 1 ELSE player1_ready END,
+                player2_ready = CASE WHEN player2_id = ? THEN 1 ELSE player2_ready END,
+                status = CASE
+                    WHEN (player1_id = ? AND player2_ready = 1) OR (player2_id = ? AND player1_ready = 1)
+                    THEN 'active' ELSE status END,
+                match_deadline = CASE
+                    WHEN (player1_id = ? AND player2_ready = 1) OR (player2_id = ? AND player1_ready = 1)
+                    THEN ? ELSE match_deadline END
+                WHERE id = ? AND status = 'pending' ''',
+                (uid, uid, uid, uid, uid, uid, deadline, match_id))
+            match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+            if match['status'] != 'active' and seconds_until(match['proceed_deadline']) <= 0:
+                extra = (datetime.now() + timedelta(seconds=20)).isoformat(timespec='seconds')
+                conn.execute("UPDATE matches SET proceed_deadline = ? WHERE id = ? AND status = 'pending'", (extra, match_id))
+            conn.commit()
+        if match['status'] == 'active':
             try:
-                conn.execute('BEGIN IMMEDIATE')
-                have = conn.execute('SELECT 1 FROM chat_messages WHERE match_id = ? AND is_system = 1', (match_id,)).fetchone()
+                have = conn.execute(
+                    "SELECT 1 FROM chat_messages WHERE match_id = ? AND message LIKE 'Both players proceeded%'",
+                    (match_id,)).fetchone()
                 if not have:
                     conn.execute('INSERT INTO chat_messages (match_id, user_id, message, is_system) VALUES (?, ?, ?, 1)',
                                  (match_id, match['player1_id'], 'Both players proceeded. You have 20 minutes. The higher-rated player sends the Friend Match code.'))
-                conn.execute('COMMIT')
-            except Exception:
+                    conn.commit()
+            except sqlite3.OperationalError:
                 try:
-                    conn.execute('ROLLBACK')
+                    conn.execute('INSERT INTO chat_messages (match_id, user_id, message) VALUES (?, ?, ?)',
+                                 (match_id, match['player1_id'], 'Both players proceeded. You have 20 minutes. The higher-rated player sends the Friend Match code.'))
+                    conn.commit()
                 except Exception:
                     pass
         fresh = open_match_for(conn, uid)
-        payload = match_payload(conn, fresh, uid) if fresh else None
-        conn.close()
-        return jsonify({'success': True, 'match': payload})
-    except Exception:
         try:
-            conn.execute('ROLLBACK')
+            payload = match_payload(conn, fresh, uid) if fresh else None
         except Exception:
-            pass
+            payload = None
+        if payload is None and fresh is not None:
+            payload = {
+                'id': fresh['id'],
+                'status': fresh['status'],
+                'both_ready': bool(fresh['player1_ready']) and bool(fresh['player2_ready']),
+                'you_ready': True,
+                'time_left': seconds_until(fresh['match_deadline']) if fresh['status'] == 'active' else 0,
+            }
+        conn.close()
+        if payload:
+            return jsonify({'success': True, 'match': payload})
+        return jsonify({'error': 'Match is no longer waiting'}), 400
+    except Exception as exc:
         try:
             conn.close()
         except Exception:
             pass
-        return jsonify({'error': 'Could not lock in. Press Proceed again.'}), 500
+        return jsonify({'error': 'Could not lock in. Press Proceed again.', 'detail': '%s: %s' % (type(exc).__name__, exc)}), 500
 
 @app.route('/api/match/<int:match_id>/cancel', methods=['POST'])
 @login_required

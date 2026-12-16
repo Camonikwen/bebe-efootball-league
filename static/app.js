@@ -6,39 +6,119 @@ let matchTimer = null;
 function playSound(name) {
     const audio = new Audio('/static/' + name + '.mp3');
     audio.volume = 0.6;
-    audio.play().catch(() => {});
+    audio.play().catch(function () {});
+}
+
+function addText(parent, className, text) {
+    const node = document.createElement('div');
+    if (className) node.className = className;
+    node.textContent = text;
+    parent.appendChild(node);
+    return node;
 }
 
 async function loadUser() {
     const res = await fetch('/api/me');
     const user = await res.json();
     document.getElementById('userInfo').textContent = user.username;
-    let socials = '';
-    if (user.social_x) socials += `<div style="margin-top:6px;font-size:13px;color:#94a3b8;">X: @${user.social_x}</div>`;
-    if (user.social_discord) socials += `<div style="font-size:13px;color:#94a3b8;">Discord: ${user.social_discord}</div>`;
-    document.getElementById('playerCard').innerHTML = `
-        <div class="username">${user.username}</div>
-        <div class="rating">${user.rating}</div>
-        <div class="division">Division ${user.division}</div>
-        <div class="stats">
-            <span>\( {user.wins}W</span> <span> \){user.draws}D</span> <span>${user.losses}L</span>
-            <span>Streak: ${user.win_streak}</span>
-        </div>
-        ${socials}
-    `;
+
+    const card = document.getElementById('playerCard');
+    card.innerHTML = '';
+
+    addText(card, 'username', user.username);
+
+    const rating = addText(card, 'points', String(user.rating));
+    rating.style.fontSize = '48px';
+    rating.style.fontWeight = '800';
+    rating.style.color = '#3b82f6';
+    rating.style.lineHeight = '1.1';
+    rating.style.margin = '4px 0';
+
+    addText(card, 'division', 'Division ' + user.division);
+
+    const stats = document.createElement('div');
+    stats.className = 'stats';
+    stats.style.display = 'flex';
+    stats.style.justifyContent = 'center';
+    stats.style.flexWrap = 'wrap';
+    stats.style.gap = '8px';
+    stats.style.marginTop = '12px';
+
+    const bits = [
+        user.wins + 'W',
+        user.draws + 'D',
+        user.losses + 'L',
+        'Streak ' + user.win_streak
+    ];
+    bits.forEach(function (label) {
+        const chip = document.createElement('span');
+        chip.textContent = label;
+        chip.style.background = '#0f172a';
+        chip.style.borderRadius = '999px';
+        chip.style.padding = '6px 10px';
+        chip.style.fontSize = '13px';
+        stats.appendChild(chip);
+    });
+    card.appendChild(stats);
+
+    if (user.social_x) addText(card, 'social', 'X: @' + user.social_x).style.cssText = 'margin-top:10px;font-size:13px;color:#94a3b8;';
+    if (user.social_discord) addText(card, 'social', 'Discord: ' + user.social_discord).style.cssText = 'font-size:13px;color:#94a3b8;';
 }
 
 async function loadLeaderboard() {
     const res = await fetch('/api/leaderboard');
     const players = await res.json();
-    document.getElementById('leaderboard').innerHTML = players.map(p => `
-        <div class="leaderboard-row">
-            <div class="rank">${p.rank}</div>
-            <div class="name">${p.username}</div>
-            <div class="division">Div ${p.division}</div>
-            <div class="rating">${p.rating}</div>
-        </div>
-    `).join('');
+    const box = document.getElementById('leaderboard');
+    box.innerHTML = '';
+
+    players.forEach(function (p) {
+        const row = document.createElement('div');
+        row.className = 'leaderboard-row';
+        row.style.display = 'flex';
+        row.style.alignItems = 'center';
+        row.style.gap = '10px';
+        row.style.padding = '12px 0';
+        row.style.borderBottom = '1px solid #334155';
+        row.style.overflow = 'hidden';
+
+        const rank = document.createElement('div');
+        rank.textContent = String(p.rank);
+        rank.style.width = '28px';
+        rank.style.flexShrink = '0';
+        rank.style.fontWeight = '700';
+        rank.style.color = '#94a3b8';
+
+        const name = document.createElement('div');
+        name.textContent = p.username;
+        name.style.flex = '1';
+        name.style.minWidth = '0';
+        name.style.overflow = 'hidden';
+        name.style.textOverflow = 'ellipsis';
+        name.style.whiteSpace = 'nowrap';
+
+        const division = document.createElement('div');
+        division.textContent = 'Div ' + p.division;
+        division.style.flexShrink = '0';
+        division.style.width = '52px';
+        division.style.color = '#94a3b8';
+        division.style.fontSize = '13px';
+
+        const rating = document.createElement('div');
+        rating.textContent = String(p.rating);
+        rating.style.flexShrink = '0';
+        rating.style.width = '58px';
+        rating.style.textAlign = 'right';
+        rating.style.fontSize = '16px';
+        rating.style.fontWeight = '700';
+        rating.style.color = '#3b82f6';
+        rating.style.lineHeight = '1';
+
+        row.appendChild(rank);
+        row.appendChild(name);
+        row.appendChild(division);
+        row.appendChild(rating);
+        box.appendChild(row);
+    });
 }
 
 async function checkQueue() {
@@ -92,7 +172,7 @@ function startProceedTimer() {
     const el = document.getElementById('proceedTimer');
     if (el) el.textContent = time;
     clearInterval(proceedTimer);
-    proceedTimer = setInterval(() => {
+    proceedTimer = setInterval(function () {
         time--;
         if (el) el.textContent = time;
         if (time <= 0) {
@@ -102,85 +182,97 @@ function startProceedTimer() {
     }, 1000);
 }
 
+function pad2(n) {
+    return (n < 10 ? '0' : '') + n;
+}
+
 function startMatchTimer() {
     let time = 20 * 60;
     clearInterval(matchTimer);
-    matchTimer = setInterval(() => {
+    matchTimer = setInterval(function () {
         time--;
         const mins = Math.floor(time / 60);
         const secs = time % 60;
         const el = document.getElementById('matchTimer');
-        if (el) el.textContent = `\( {mins.toString().padStart(2,'0')}: \){secs.toString().padStart(2,'0')}`;
+        if (el) el.textContent = pad2(mins) + ':' + pad2(secs);
         if (time <= 0) clearInterval(matchTimer);
     }, 1000);
 }
 
 async function loadMessages() {
     if (!currentMatch) return;
-    const res = await fetch(`/api/match/${currentMatch.id}/messages`);
+    const res = await fetch('/api/match/' + currentMatch.id + '/messages');
     const messages = await res.json();
-    document.getElementById('chatMessages').innerHTML = messages.map(m => `
-        <div class="chat-message ${m.is_system ? 'system' : ''}">
-            <strong>${m.username}:</strong> ${m.message}
-        </div>
-    `).join('');
-    const chat = document.getElementById('chatMessages');
-    if (chat) chat.scrollTop = chat.scrollHeight;
+    const box = document.getElementById('chatMessages');
+    box.innerHTML = '';
+    messages.forEach(function (m) {
+        const line = document.createElement('div');
+        line.className = 'chat-message' + (m.is_system ? ' system' : '');
+        const who = document.createElement('strong');
+        who.textContent = m.username + ': ';
+        line.appendChild(who);
+        line.appendChild(document.createTextNode(m.message));
+        box.appendChild(line);
+    });
+    box.scrollTop = box.scrollHeight;
 }
 
-document.getElementById('queueBtn').onclick = async () => {
+document.getElementById('queueBtn').onclick = async function () {
     await fetch('/api/queue', { method: 'POST' });
     checkQueue();
 };
 
-document.getElementById('leaveBtn').onclick = async () => {
+document.getElementById('leaveBtn').onclick = async function () {
     await fetch('/api/queue', { method: 'DELETE' });
     checkQueue();
 };
 
-document.getElementById('proceedBtn').onclick = async () => {
+document.getElementById('proceedBtn').onclick = async function () {
     if (!currentMatch) return;
-    await fetch(`/api/match/${currentMatch.id}/proceed`, { method: 'POST' });
+    await fetch('/api/match/' + currentMatch.id + '/proceed', { method: 'POST' });
     clearInterval(proceedTimer);
     checkQueue();
 };
 
-document.getElementById('forfeitBtn')?.addEventListener('click', async () => {
-    if (!currentMatch) return;
-    if (confirm('Forfeit this match? Your opponent will automatically get the win.')) {
-        const res = await fetch(`/api/match/${currentMatch.id}/forfeit`, { method: 'POST' });
-        if (res.ok) {
-            alert('You forfeited. Opponent gets the win.');
-            location.reload();
+const forfeitBtn = document.getElementById('forfeitBtn');
+if (forfeitBtn) {
+    forfeitBtn.addEventListener('click', async function () {
+        if (!currentMatch) return;
+        if (confirm('Forfeit this match? Your opponent will automatically get the win.')) {
+            const res = await fetch('/api/match/' + currentMatch.id + '/forfeit', { method: 'POST' });
+            if (res.ok) {
+                alert('You forfeited. Opponent gets the win.');
+                location.reload();
+            }
         }
-    }
-});
+    });
+}
 
-document.getElementById('sendBtn').onclick = async () => {
+document.getElementById('sendBtn').onclick = async function () {
     const input = document.getElementById('chatInput');
     const message = input.value.trim();
     if (!message || !currentMatch) return;
-    await fetch(`/api/match/${currentMatch.id}/messages`, {
+    await fetch('/api/match/' + currentMatch.id + '/messages', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ message })
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: message })
     });
     playSound('message');
     input.value = '';
     loadMessages();
 };
 
-document.getElementById('chatInput').onkeypress = (e) => {
+document.getElementById('chatInput').onkeypress = function (e) {
     if (e.key === 'Enter') document.getElementById('sendBtn').click();
 };
 
-document.getElementById('submitResultBtn').onclick = async () => {
+document.getElementById('submitResultBtn').onclick = async function () {
     if (!currentMatch) return;
-    const s1 = parseInt(document.getElementById('score1').value) || 0;
-    const s2 = parseInt(document.getElementById('score2').value) || 0;
-    const res = await fetch(`/api/match/${currentMatch.id}/result`, {
+    const s1 = parseInt(document.getElementById('score1').value, 10) || 0;
+    const s2 = parseInt(document.getElementById('score2').value, 10) || 0;
+    const res = await fetch('/api/match/' + currentMatch.id + '/result', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ score1: s1, score2: s2 })
     });
     if (res.ok) {
@@ -199,14 +291,14 @@ async function loadProfile() {
     if (user.social_discord) document.getElementById('socialDiscord').value = user.social_discord;
 }
 
-document.getElementById('saveProfileBtn').onclick = async () => {
+document.getElementById('saveProfileBtn').onclick = async function () {
     const data = {
         social_x: document.getElementById('socialX').value.trim(),
         social_discord: document.getElementById('socialDiscord').value.trim()
     };
     await fetch('/api/profile', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
     });
     alert('Profile saved');
@@ -224,9 +316,15 @@ async function updateCountdown() {
     const data = await res.json();
     const el = document.getElementById('countdown');
     if (!el) return;
-    const mins = Math.floor(data.remaining / 60);
-    const secs = data.remaining % 60;
-    el.textContent = data.label + ' ' + mins + 'm ' + secs + 's';
+    const total = data.remaining || 0;
+    const hours = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    if (data.status === 'open' && hours >= 20) {
+        el.textContent = (data.phase ? data.phase + ' · ' : '') + 'League is open';
+        return;
+    }
+    const clock = hours > 0 ? (hours + 'h ' + mins + 'm') : (mins + 'm');
+    el.textContent = data.label + ' ' + clock;
 }
 setInterval(updateCountdown, 1000);
 updateCountdown();

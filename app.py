@@ -307,6 +307,22 @@ def sweep(conn):
             if fresh and fresh['status'] == 'reported':
                 apply_scores(conn, fresh)
 
+def clean_handle(value):
+    value = (value or '').strip().lstrip('@')
+    return ''.join(ch for ch in value if ch.isalnum() or ch in '._')
+
+def social_parts(row):
+    keys = row.keys() if hasattr(row, 'keys') else []
+    x = clean_handle(row['social_x'] if 'social_x' in keys else '')
+    tiktok = clean_handle(row['social_tiktok'] if 'social_tiktok' in keys else '')
+    whatsapp = (row['social_whatsapp'] or '').strip() if 'social_whatsapp' in keys else ''
+    digits = ''.join(ch for ch in whatsapp if ch.isdigit())
+    return x, tiktok, whatsapp, digits
+
+def has_social(row):
+    x, tiktok, whatsapp, digits = social_parts(row)
+    return len(x) >= 2 or len(tiktok) >= 2 or len(digits) >= 8
+
 def save_image(file_storage, prefix):
     if not file_storage or not file_storage.filename:
         return None
@@ -544,12 +560,16 @@ def api_player():
 @login_required
 def update_profile():
     data = request.json or {}
+    x, tiktok, whatsapp, digits = social_parts({
+        'social_x': data.get('social_x'),
+        'social_tiktok': data.get('social_tiktok'),
+        'social_whatsapp': data.get('social_whatsapp'),
+    })
+    if len(x) < 2 and len(tiktok) < 2 and len(digits) < 8:
+        return jsonify({'error': 'Add at least one: an X handle, a TikTok handle, or a WhatsApp number.'}), 400
     conn = get_db()
     conn.execute('UPDATE users SET social_x = ?, social_tiktok = ?, social_whatsapp = ? WHERE id = ?',
-                 ((data.get('social_x') or '').strip().lstrip('@'),
-                  (data.get('social_tiktok') or '').strip().lstrip('@'),
-                  (data.get('social_whatsapp') or '').strip(),
-                  session['user_id']))
+                 (x, tiktok, whatsapp, session['user_id']))
     conn.commit()
     conn.close()
     return jsonify({'success': True})
@@ -601,11 +621,15 @@ def queue():
     if not is_league_open(conn):
         conn.close()
         return jsonify({'error': 'Phase ended. Matchmaking is closed.'}), 400
+    me = conn.execute('SELECT rating, social_x, social_tiktok, social_whatsapp FROM users WHERE id = ?', (uid,)).fetchone()
+    if not has_social(me):
+        conn.close()
+        return jsonify({'error': 'Add at least one social and save it before you find a match. X, TikTok, or WhatsApp.'}), 400
     conn.execute("DELETE FROM queue WHERE joined_at < datetime('now', '-5 minutes')")
     conn.execute('INSERT OR REPLACE INTO queue (user_id, joined_at) VALUES (?, CURRENT_TIMESTAMP)', (uid,))
-    me = conn.execute('SELECT rating FROM users WHERE id = ?', (uid,)).fetchone()
-    candidates = conn.execute('''SELECT q.user_id, u.rating FROM queue q
+    candidates = conn.execute('''SELECT q.user_id, u.rating, u.social_x, u.social_tiktok, u.social_whatsapp FROM queue q
         JOIN users u ON u.id = q.user_id WHERE q.user_id != ?''', (uid,)).fetchall()
+    candidates = [row for row in candidates if has_social(row)]
     conn.commit()
     if candidates:
         opp = min(candidates, key=lambda r: (abs(r['rating'] - me['rating']), r['user_id']))
@@ -889,7 +913,7 @@ def admin_dashboard():
     end_label = remaining_label(end)
     end_value = get_setting(conn, 'phase_end', '')
     q = (request.args.get('q') or '').strip()
-    users = conn.execute('SELECT id, username, rating, wins, draws, losses FROM users ORDER BY rating DESC').fetchall()
+    users = conn.execute('SELECT id, username, rating, wins, draws, losses, social_x, social_tiktok, social_whatsapp FROM users ORDER BY rating DESC').fetchall()
     if q:
         needle = q.lower()
         users = [u for u in users if needle in u['username'].lower() or needle == str(u['id'])]
@@ -945,10 +969,19 @@ def admin_dashboard():
         if m['status'] == 'disputed':
             continue
         page.append(score_form(m))
-    page.append('<h3>Player records</h3><p>This overwrites rating and W-D-L directly. Use it when a result was false and the match edit is not enough.</p>')
+    page.append('<h3>Player records</h3><p>Socials are public. Use them to reach a winner. This form overwrites rating and W-D-L.</p>')
     for i, u in enumerate(users, 1):
-        page.append('<form class="box" method="post" action="/admin/set_player"><input type="hidden" name="username" value="%s"><b>%s. %s</b><br>Rating <input name="rating" type="number" value="%s" style="width:80px"> W <input name="wins" type="number" value="%s" style="width:60px"> D <input name="draws" type="number" value="%s" style="width:60px"> L <input name="losses" type="number" value="%s" style="width:60px"><button>Save record</button></form>' % (
-            e(u['username']), i, e(u['username']), u['rating'], u['wins'], u['draws'], u['losses']))
+        x, tiktok, whatsapp, digits = social_parts(u)
+        links = []
+        if len(x) >= 2:
+            links.append('<a href="https://x.com/%s" target="_blank">X @%s</a>' % (e(x), e(x)))
+        if len(tiktok) >= 2:
+            links.append('<a href="https://www.tiktok.com/@%s" target="_blank">TikTok @%s</a>' % (e(tiktok), e(tiktok)))
+        if len(digits) >= 8:
+            links.append('<a href="https://wa.me/%s" target="_blank">WhatsApp %s</a>' % (digits, e(whatsapp)))
+        contact = ' · '.join(links) if links else 'No social yet'
+        page.append('<form class="box" method="post" action="/admin/set_player"><input type="hidden" name="username" value="%s"><b>%s. %s</b><br>%s<br>Rating <input name="rating" type="number" value="%s" style="width:80px"> W <input name="wins" type="number" value="%s" style="width:60px"> D <input name="draws" type="number" value="%s" style="width:60px"> L <input name="losses" type="number" value="%s" style="width:60px"><button>Save record</button></form>' % (
+            e(u['username']), i, e(u['username']), contact, u['rating'], u['wins'], u['draws'], u['losses']))
     page.append('</body></html>')
     return ''.join(page)
 

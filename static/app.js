@@ -1,224 +1,346 @@
-let currentMatch = null;
-let pollInterval = null;
-let proceedTimer = null;
-let matchTimer = null;
+var currentMatch = null;
+var pollTimer = null;
+var meName = '';
+var lastMatchKey = '';
+var lastMsgId = 0;
+var audioOn = false;
+var sounds = {};
 
-function playSound(name) {
-    const audio = new Audio('/static/' + name + '.mp3');
-    audio.volume = 0.6;
-    audio.play().catch(function () {});
+function unlockAudio() {
+    if (audioOn) return;
+    audioOn = true;
+    ['matchfound', 'message', 'result'].forEach(function (name) {
+        var audio = new Audio('/static/' + name + '.mp3');
+        audio.preload = 'auto';
+        audio.volume = 0.7;
+        sounds[name] = audio;
+    });
 }
 
-function addText(parent, className, text) {
-    const node = document.createElement('div');
+function playSound(name) {
+    unlockAudio();
+    var audio = sounds[name];
+    if (!audio) return;
+    try {
+        audio.currentTime = 0;
+        var play = audio.play();
+        if (play && play.catch) play.catch(function () {});
+    } catch (err) {}
+}
+
+document.addEventListener('pointerdown', unlockAudio, { once: true });
+
+function pad2(n) {
+    n = Math.max(0, n);
+    return (n < 10 ? '0' : '') + n;
+}
+
+function clock(total) {
+    total = Math.max(0, total || 0);
+    return pad2(Math.floor(total / 60)) + ':' + pad2(total % 60);
+}
+
+function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function el(tag, className, text) {
+    var node = document.createElement(tag);
     if (className) node.className = className;
-    node.textContent = text;
-    parent.appendChild(node);
+    if (text != null) node.textContent = text;
     return node;
 }
 
 async function loadUser() {
-    const res = await fetch('/api/me');
-    const user = await res.json();
+    var res = await fetch('/api/me');
+    var user = await res.json();
+    meName = user.username;
     document.getElementById('userInfo').textContent = user.username;
-
-    const card = document.getElementById('playerCard');
-    card.innerHTML = '';
-
-    addText(card, 'username', user.username);
-
-    const rating = addText(card, 'points', String(user.rating));
-    rating.style.fontSize = '48px';
-    rating.style.fontWeight = '800';
-    rating.style.color = '#3b82f6';
-    rating.style.lineHeight = '1.1';
-    rating.style.margin = '4px 0';
-
-    addText(card, 'division', 'Division ' + user.division);
-
-    const stats = document.createElement('div');
-    stats.className = 'stats';
-    stats.style.display = 'flex';
-    stats.style.justifyContent = 'center';
-    stats.style.flexWrap = 'wrap';
-    stats.style.gap = '8px';
-    stats.style.marginTop = '12px';
-
-    const bits = [
-        user.wins + 'W',
-        user.draws + 'D',
-        user.losses + 'L',
-        'Streak ' + user.win_streak
-    ];
-    bits.forEach(function (label) {
-        const chip = document.createElement('span');
-        chip.textContent = label;
-        chip.style.background = '#0f172a';
-        chip.style.borderRadius = '999px';
-        chip.style.padding = '6px 10px';
-        chip.style.fontSize = '13px';
-        stats.appendChild(chip);
+    var card = document.getElementById('playerCard');
+    clear(card);
+    card.appendChild(el('div', 'username', user.username));
+    card.appendChild(el('div', 'points', String(user.rating)));
+    card.appendChild(el('div', 'division', 'Division ' + user.division));
+    var stats = el('div', 'stats');
+    [user.wins + 'W', user.draws + 'D', user.losses + 'L', 'Streak ' + user.win_streak, user.win_rate + '% win rate'].forEach(function (label) {
+        stats.appendChild(el('span', 'chip', label));
     });
     card.appendChild(stats);
+    if (user.badges && user.badges.length) {
+        var box = el('div', 'badges');
+        user.badges.forEach(function (b) { box.appendChild(el('span', 'badge', b)); });
+        card.appendChild(box);
+    }
+    document.getElementById('socialX').value = user.social_x || '';
+    document.getElementById('socialTiktok').value = user.social_tiktok || '';
+    document.getElementById('socialWhatsapp').value = user.social_whatsapp || '';
+    var preview = document.getElementById('squadPreview');
+    if (user.squad) {
+        preview.src = user.squad;
+        preview.classList.remove('hidden');
+    }
+}
 
-    if (user.social_x) addText(card, 'social', 'X: @' + user.social_x).style.cssText = 'margin-top:10px;font-size:13px;color:#94a3b8;';
-    if (user.social_discord) addText(card, 'social', 'Discord: ' + user.social_discord).style.cssText = 'font-size:13px;color:#94a3b8;';
+async function loadHistory() {
+    var res = await fetch('/api/history');
+    var rows = await res.json();
+    var box = document.getElementById('history');
+    clear(box);
+    if (!rows.length) {
+        box.appendChild(el('div', 'sub', 'No confirmed matches yet.'));
+        return;
+    }
+    rows.forEach(function (m) {
+        var line = el('div', 'row');
+        var left = el('div', 'grow');
+        left.appendChild(el('div', 'nm', m.result + ' vs ' + m.opponent));
+        left.appendChild(el('div', 'sub', (m.your_score == null ? '-' : m.your_score) + ' - ' + (m.opp_score == null ? '-' : m.opp_score)));
+        var delta = el('div', 'pts', (m.delta > 0 ? '+' : '') + m.delta);
+        line.appendChild(left);
+        line.appendChild(delta);
+        box.appendChild(line);
+    });
 }
 
 async function loadLeaderboard() {
-    const res = await fetch('/api/leaderboard');
-    const players = await res.json();
-    const box = document.getElementById('leaderboard');
-    box.innerHTML = '';
-
+    var res = await fetch('/api/leaderboard');
+    var players = await res.json();
+    var box = document.getElementById('leaderboard');
+    clear(box);
     players.forEach(function (p) {
-        const row = document.createElement('div');
-        row.className = 'leaderboard-row';
-        row.style.display = 'flex';
-        row.style.alignItems = 'center';
-        row.style.gap = '10px';
-        row.style.padding = '12px 0';
-        row.style.borderBottom = '1px solid #334155';
-        row.style.overflow = 'hidden';
-
-        const rank = document.createElement('div');
-        rank.textContent = String(p.rank);
-        rank.style.width = '28px';
-        rank.style.flexShrink = '0';
-        rank.style.fontWeight = '700';
-        rank.style.color = '#94a3b8';
-
-        const name = document.createElement('div');
-        name.textContent = p.username;
-        name.style.flex = '1';
-        name.style.minWidth = '0';
-        name.style.overflow = 'hidden';
-        name.style.textOverflow = 'ellipsis';
-        name.style.whiteSpace = 'nowrap';
-
-        const division = document.createElement('div');
-        division.textContent = 'Div ' + p.division;
-        division.style.flexShrink = '0';
-        division.style.width = '52px';
-        division.style.color = '#94a3b8';
-        division.style.fontSize = '13px';
-
-        const rating = document.createElement('div');
-        rating.textContent = String(p.rating);
-        rating.style.flexShrink = '0';
-        rating.style.width = '58px';
-        rating.style.textAlign = 'right';
-        rating.style.fontSize = '16px';
-        rating.style.fontWeight = '700';
-        rating.style.color = '#3b82f6';
-        rating.style.lineHeight = '1';
-
-        row.appendChild(rank);
-        row.appendChild(name);
-        row.appendChild(division);
-        row.appendChild(rating);
+        var row = el('div', 'row player-row');
+        row.appendChild(el('div', 'rank', String(p.rank)));
+        var mid = el('div', 'grow');
+        mid.appendChild(el('div', 'nm', p.username));
+        var bits = [];
+        if (p.social_x) bits.push('X @' + p.social_x);
+        if (p.social_tiktok) bits.push('TikTok @' + p.social_tiktok);
+        if (p.social_whatsapp) bits.push('WhatsApp ' + p.social_whatsapp);
+        if (bits.length) mid.appendChild(el('div', 'sub', bits.join(' · ')));
+        row.appendChild(mid);
+        row.appendChild(el('div', 'meta', 'Div ' + p.division));
+        row.appendChild(el('div', 'pts', String(p.rating)));
+        row.onclick = function () { openPlayer(p.username); };
         box.appendChild(row);
     });
 }
 
-async function checkQueue() {
-    const res = await fetch('/api/queue/status');
-    const data = await res.json();
-    if (data.match) showMatch(data.match);
-    else if (data.in_queue) showQueue();
-    else hideAll();
+async function openPlayer(name) {
+    var res = await fetch('/api/player?name=' + encodeURIComponent(name));
+    var user = await res.json();
+    var hres = await fetch('/api/history?opponent=' + encodeURIComponent(name));
+    var games = await hres.json();
+    var body = document.getElementById('modalBody');
+    clear(body);
+    body.appendChild(el('div', 'username', user.username));
+    body.appendChild(el('div', 'points', String(user.rating)));
+    body.appendChild(el('div', 'division', 'Division ' + user.division));
+    if (user.social_x) {
+        var x = el('div', null, '');
+        var a = el('a', 'link', 'X: @' + user.social_x);
+        a.href = 'https://x.com/' + user.social_x;
+        a.target = '_blank';
+        x.appendChild(a);
+        x.style.marginTop = '8px';
+        body.appendChild(x);
+    }
+    if (user.social_tiktok) {
+        var tt = el('div', null, '');
+        var ta = el('a', 'link', 'TikTok: @' + user.social_tiktok);
+        ta.href = 'https://www.tiktok.com/@' + user.social_tiktok;
+        ta.target = '_blank';
+        tt.appendChild(ta);
+        tt.style.marginTop = '8px';
+        body.appendChild(tt);
+    }
+    if (user.social_whatsapp) {
+        var digits = String(user.social_whatsapp).replace(/\D/g, '');
+        var wa = el('div', null, '');
+        if (digits.length >= 8) {
+            var waLink = el('a', 'link', 'WhatsApp: ' + user.social_whatsapp);
+            waLink.href = 'https://wa.me/' + digits;
+            waLink.target = '_blank';
+            wa.appendChild(waLink);
+        } else {
+            wa.textContent = 'WhatsApp: ' + user.social_whatsapp;
+        }
+        wa.style.marginTop = '8px';
+        body.appendChild(wa);
+    }
+    if (user.badges && user.badges.length) {
+        var badges = el('div', 'badges');
+        user.badges.forEach(function (b) { badges.appendChild(el('span', 'badge', b)); });
+        body.appendChild(badges);
+    }
+    if (user.squad) {
+        var img = el('img', 'squad');
+        img.src = user.squad;
+        img.alt = 'Squad';
+        body.appendChild(img);
+    } else {
+        body.appendChild(el('p', 'sub', 'No squad uploaded.'));
+    }
+    body.appendChild(el('h3', null, 'Your matches vs ' + user.username));
+    if (!games.length) body.appendChild(el('p', 'sub', 'None yet.'));
+    games.forEach(function (m) {
+        body.appendChild(el('div', 'msg', m.result + '  ' + m.your_score + '-' + m.opp_score + '  (' + (m.delta > 0 ? '+' : '') + m.delta + ')'));
+    });
+    document.getElementById('modal').style.display = 'block';
 }
+
+document.getElementById('closeModal').onclick = function () {
+    document.getElementById('modal').style.display = 'none';
+};
 
 function showQueue() {
-    document.getElementById('queueBtn').style.display = 'none';
-    document.getElementById('leaveBtn').style.display = 'block';
-    document.getElementById('queueStatus').style.display = 'block';
-    document.getElementById('matchPanel').style.display = 'none';
+    document.getElementById('queueBtn').classList.add('hidden');
+    document.getElementById('leaveBtn').classList.remove('hidden');
+    document.getElementById('queueStatus').classList.remove('hidden');
+    document.getElementById('matchPanel').classList.add('hidden');
 }
 
-function showMatch(match) {
-    currentMatch = match;
-    playSound('matchfound');
-    document.getElementById('queueBtn').style.display = 'none';
-    document.getElementById('leaveBtn').style.display = 'none';
-    document.getElementById('queueStatus').style.display = 'none';
-    document.getElementById('matchPanel').style.display = 'block';
-    if (match.status === 'pending') {
-        document.getElementById('proceedPanel').style.display = 'block';
-        document.getElementById('chatPanel').style.display = 'none';
-        startProceedTimer();
-    } else if (match.status === 'active') {
-        document.getElementById('proceedPanel').style.display = 'none';
-        document.getElementById('chatPanel').style.display = 'block';
-        document.getElementById('codeNotice').textContent = match.code_sender
-            ? 'You are sending the code. Create a Friend Match and paste the code here.'
-            : 'Waiting for opponent to send the code.';
-        startMatchTimer();
-        loadMessages();
+function hideLobby() {
+    document.getElementById('queueBtn').classList.remove('hidden');
+    document.getElementById('leaveBtn').classList.add('hidden');
+    document.getElementById('queueStatus').classList.add('hidden');
+    document.getElementById('matchPanel').classList.add('hidden');
+    currentMatch = null;
+}
+
+function fillOpponent(match, boxId) {
+    var box = document.getElementById(boxId || 'opponentBox');
+    clear(box);
+    box.appendChild(el('div', 'username', match.opponent));
+    box.appendChild(el('div', 'points', String(match.opponent_rating)));
+    box.appendChild(el('div', 'division', 'Division ' + match.opponent_division));
+    var bits = [];
+    if (match.opponent_x) bits.push('X @' + match.opponent_x);
+    if (match.opponent_tiktok) bits.push('TikTok @' + match.opponent_tiktok);
+    if (match.opponent_whatsapp) bits.push('WhatsApp ' + match.opponent_whatsapp);
+    if (bits.length) box.appendChild(el('div', 'sub', bits.join(' · ')));
+    if (match.opponent_squad) {
+        var img = el('img', 'squad');
+        img.src = match.opponent_squad;
+        img.alt = 'Opponent squad';
+        box.appendChild(img);
     }
 }
 
-function hideAll() {
-    document.getElementById('queueBtn').style.display = 'block';
-    document.getElementById('leaveBtn').style.display = 'none';
-    document.getElementById('queueStatus').style.display = 'none';
-    document.getElementById('matchPanel').style.display = 'none';
-    clearInterval(proceedTimer);
-    clearInterval(matchTimer);
-}
-
-function startProceedTimer() {
-    let time = 10;
-    const el = document.getElementById('proceedTimer');
-    if (el) el.textContent = time;
-    clearInterval(proceedTimer);
-    proceedTimer = setInterval(function () {
-        time--;
-        if (el) el.textContent = time;
-        if (time <= 0) {
-            clearInterval(proceedTimer);
-            hideAll();
-        }
-    }, 1000);
-}
-
-function pad2(n) {
-    return (n < 10 ? '0' : '') + n;
-}
-
-function startMatchTimer() {
-    let time = 20 * 60;
-    clearInterval(matchTimer);
-    matchTimer = setInterval(function () {
-        time--;
-        const mins = Math.floor(time / 60);
-        const secs = time % 60;
-        const el = document.getElementById('matchTimer');
-        if (el) el.textContent = pad2(mins) + ':' + pad2(secs);
-        if (time <= 0) clearInterval(matchTimer);
-    }, 1000);
+function showMatch(match) {
+    var key = match.id + ':' + match.status;
+    if (key !== lastMatchKey) {
+        if (match.status === 'pending') playSound('matchfound');
+        lastMatchKey = key;
+    }
+    currentMatch = match;
+    document.getElementById('queueBtn').classList.add('hidden');
+    document.getElementById('leaveBtn').classList.add('hidden');
+    document.getElementById('queueStatus').classList.add('hidden');
+    document.getElementById('matchPanel').classList.remove('hidden');
+    var pending = match.status === 'pending';
+    document.getElementById('proceedPanel').classList.toggle('hidden', !pending);
+    document.getElementById('livePanel').classList.toggle('hidden', pending);
+    if (pending) {
+        document.getElementById('proceedTimer').textContent = String(match.proceed_left);
+        document.getElementById('beforeProceed').classList.toggle('hidden', !!match.you_ready);
+        document.getElementById('afterProceed').classList.toggle('hidden', !match.you_ready);
+        if (match.you_ready && match.opponent) fillOpponent(match, 'peekBox');
+        return;
+    }
+    fillOpponent(match);
+    document.getElementById('codeBanner').textContent = match.you_send_code
+        ? 'You send the code. Create the Friend Match, then paste the code in the chat.'
+        : 'Wait for the code in the chat, then join that Friend Match.';
+    document.getElementById('matchTimer').textContent = clock(match.time_left);
+    var reporting = match.status === 'active';
+    var needYou = match.status === 'reported' && !match.you_reported;
+    var waiting = match.status === 'reported' && match.you_reported;
+    var disputed = match.status === 'disputed';
+    document.getElementById('reportBox').classList.toggle('hidden', !reporting);
+    document.getElementById('confirmBox').classList.toggle('hidden', !(needYou || waiting || disputed));
+    document.getElementById('agreeBtn').classList.toggle('hidden', !needYou);
+    document.getElementById('disputeBtn').classList.toggle('hidden', disputed || waiting);
+    document.getElementById('forfeitBtn').classList.toggle('hidden', !reporting);
+    var title = document.getElementById('confirmTitle');
+    var text = document.getElementById('confirmText');
+    if (needYou) {
+        title.textContent = 'Opponent posted a score';
+        text.textContent = 'Posted score is You ' + match.your_score + ' - ' + match.opp_score + ' Them. Agree, or dispute. ' + match.confirm_left + 's left, then it stands.';
+    } else if (waiting) {
+        title.textContent = 'Waiting for opponent';
+        text.textContent = 'You posted ' + match.your_score + '-' + match.opp_score + '. If they do nothing, it stands in ' + match.confirm_left + 's.';
+    } else if (disputed) {
+        title.textContent = 'Disputed';
+        text.textContent = 'Ratings are on hold until admin sets the score.';
+    }
+    var shot = document.getElementById('confirmShot');
+    if (match.screenshot && (needYou || waiting || disputed)) {
+        shot.src = match.screenshot;
+        shot.classList.remove('hidden');
+    } else {
+        shot.classList.add('hidden');
+    }
+    if (match.status !== 'pending') loadMessages();
 }
 
 async function loadMessages() {
     if (!currentMatch) return;
-    const res = await fetch('/api/match/' + currentMatch.id + '/messages');
-    const messages = await res.json();
-    const box = document.getElementById('chatMessages');
-    box.innerHTML = '';
+    var res = await fetch('/api/match/' + currentMatch.id + '/messages');
+    var messages = await res.json();
+    if (!Array.isArray(messages)) return;
+    var box = document.getElementById('chatMessages');
+    var newest = messages.length ? messages[messages.length - 1].id : 0;
+    if (newest > lastMsgId && lastMsgId !== 0) {
+        var last = messages[messages.length - 1];
+        if (last.username !== meName) playSound('message');
+    }
+    if (newest) lastMsgId = newest;
+    clear(box);
     messages.forEach(function (m) {
-        const line = document.createElement('div');
-        line.className = 'chat-message' + (m.is_system ? ' system' : '');
-        const who = document.createElement('strong');
-        who.textContent = m.username + ': ';
-        line.appendChild(who);
+        var line = el('div', 'msg' + (m.is_system ? ' system' : ''));
+        if (!m.is_system) {
+            var who = el('strong', null, m.username + ': ');
+            line.appendChild(who);
+        }
         line.appendChild(document.createTextNode(m.message));
         box.appendChild(line);
     });
     box.scrollTop = box.scrollHeight;
 }
 
+async function checkQueue() {
+    var res = await fetch('/api/queue/status');
+    var data = await res.json();
+    if (data.notices && data.notices.length) {
+        data.notices.forEach(function (note) {
+            if (note.indexOf('confirmed') !== -1 || note.indexOf('voided') !== -1) playSound('result');
+            alert(note);
+        });
+        loadUser();
+        loadHistory();
+        loadLeaderboard();
+    }
+    if (data.match) showMatch(data.match);
+    else if (data.in_queue) showQueue();
+    else hideLobby();
+}
+
+async function rotateTip() {
+    try {
+        var res = await fetch('/api/tips');
+        var data = await res.json();
+        var node = document.getElementById('tipText');
+        if (node && data.tip) node.textContent = data.tip;
+    } catch (err) {}
+}
+
 document.getElementById('queueBtn').onclick = async function () {
-    await fetch('/api/queue', { method: 'POST' });
+    unlockAudio();
+    var res = await fetch('/api/queue', { method: 'POST' });
+    if (!res.ok) {
+        var data = await res.json();
+        alert(data.error || 'Could not queue');
+    }
     checkQueue();
 };
 
@@ -228,37 +350,23 @@ document.getElementById('leaveBtn').onclick = async function () {
 };
 
 document.getElementById('proceedBtn').onclick = async function () {
+    unlockAudio();
     if (!currentMatch) return;
     await fetch('/api/match/' + currentMatch.id + '/proceed', { method: 'POST' });
-    clearInterval(proceedTimer);
     checkQueue();
 };
 
-const forfeitBtn = document.getElementById('forfeitBtn');
-if (forfeitBtn) {
-    forfeitBtn.addEventListener('click', async function () {
-        if (!currentMatch) return;
-        if (confirm('Forfeit this match? Your opponent will automatically get the win.')) {
-            const res = await fetch('/api/match/' + currentMatch.id + '/forfeit', { method: 'POST' });
-            if (res.ok) {
-                alert('You forfeited. Opponent gets the win.');
-                location.reload();
-            }
-        }
-    });
-}
-
 document.getElementById('sendBtn').onclick = async function () {
-    const input = document.getElementById('chatInput');
-    const message = input.value.trim();
+    var input = document.getElementById('chatInput');
+    var message = input.value.trim();
     if (!message || !currentMatch) return;
     await fetch('/api/match/' + currentMatch.id + '/messages', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: message })
     });
-    playSound('message');
     input.value = '';
+    lastMsgId = 0;
     loadMessages();
 };
 
@@ -268,63 +376,100 @@ document.getElementById('chatInput').onkeypress = function (e) {
 
 document.getElementById('submitResultBtn').onclick = async function () {
     if (!currentMatch) return;
-    const s1 = parseInt(document.getElementById('score1').value, 10) || 0;
-    const s2 = parseInt(document.getElementById('score2').value, 10) || 0;
-    const res = await fetch('/api/match/' + currentMatch.id + '/result', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ score1: s1, score2: s2 })
-    });
+    var body = new FormData();
+    body.append('score_me', document.getElementById('scoreMe').value || '0');
+    body.append('score_opp', document.getElementById('scoreOpp').value || '0');
+    var file = document.getElementById('shot').files[0];
+    if (file) body.append('screenshot', file);
+    var res = await fetch('/api/match/' + currentMatch.id + '/result', { method: 'POST', body: body });
     if (res.ok) {
         playSound('result');
-        alert('Result submitted. Rating updated.');
-        location.reload();
+        alert('Result posted. Opponent has 2 minutes to agree or dispute.');
+        checkQueue();
     } else {
-        alert('Failed');
+        alert('Could not post the result');
     }
 };
 
-async function loadProfile() {
-    const res = await fetch('/api/me');
-    const user = await res.json();
-    if (user.social_x) document.getElementById('socialX').value = user.social_x;
-    if (user.social_discord) document.getElementById('socialDiscord').value = user.social_discord;
-}
+document.getElementById('agreeBtn').onclick = async function () {
+    if (!currentMatch) return;
+    var res = await fetch('/api/match/' + currentMatch.id + '/agree', { method: 'POST' });
+    if (res.ok) {
+        playSound('result');
+        alert('Score agreed. Ratings updated.');
+        loadUser();
+        loadHistory();
+        loadLeaderboard();
+        checkQueue();
+    }
+};
+
+document.getElementById('disputeBtn').onclick = async function () {
+    if (!currentMatch) return;
+    var res = await fetch('/api/match/' + currentMatch.id + '/dispute', { method: 'POST' });
+    if (res.ok) {
+        alert('Disputed. Admin will set the score. Ratings stay on hold.');
+        checkQueue();
+    }
+};
+
+document.getElementById('forfeitBtn').onclick = async function () {
+    if (!currentMatch) return;
+    if (!confirm('Give the opponent the win?')) return;
+    var res = await fetch('/api/match/' + currentMatch.id + '/forfeit', { method: 'POST' });
+    if (res.ok) {
+        playSound('result');
+        alert('Opponent awarded the win.');
+        loadUser();
+        loadHistory();
+        checkQueue();
+    }
+};
 
 document.getElementById('saveProfileBtn').onclick = async function () {
-    const data = {
-        social_x: document.getElementById('socialX').value.trim(),
-        social_discord: document.getElementById('socialDiscord').value.trim()
-    };
     await fetch('/api/profile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
+        body: JSON.stringify({
+            social_x: document.getElementById('socialX').value.trim(),
+            social_tiktok: document.getElementById('socialTiktok').value.trim(),
+            social_whatsapp: document.getElementById('socialWhatsapp').value.trim()
+        })
     });
-    alert('Profile saved');
+    alert('Socials saved. Other players can see them.');
     loadUser();
+    loadLeaderboard();
 };
 
-loadUser();
-loadProfile();
-loadLeaderboard();
-checkQueue();
-pollInterval = setInterval(checkQueue, 3000);
-
-async function updateCountdown() {
-    const res = await fetch('/api/league/countdown');
-    const data = await res.json();
-    const el = document.getElementById('countdown');
-    if (!el) return;
-    const total = data.remaining || 0;
-    const hours = Math.floor(total / 3600);
-    const mins = Math.floor((total % 3600) / 60);
-    if (data.status === 'open' && hours >= 20) {
-        el.textContent = (data.phase ? data.phase + ' · ' : '') + 'League is open';
+document.getElementById('saveSquadBtn').onclick = async function () {
+    var file = document.getElementById('squadFile').files[0];
+    if (!file) {
+        alert('Choose a squad screenshot first');
         return;
     }
-    const clock = hours > 0 ? (hours + 'h ' + mins + 'm') : (mins + 'm');
-    el.textContent = data.label + ' ' + clock;
+    var body = new FormData();
+    body.append('squad', file);
+    var res = await fetch('/api/squad', { method: 'POST', body: body });
+    if (res.ok) {
+        alert('Squad uploaded');
+        loadUser();
+    } else {
+        alert('Upload a png or jpg');
+    }
+};
+
+async function updateCountdown() {
+    var res = await fetch('/api/league/countdown');
+    var data = await res.json();
+    var node = document.getElementById('countdown');
+    node.textContent = (data.phase || 'Phase 1') + ' · ' + (data.label || '');
 }
-setInterval(updateCountdown, 1000);
+
+loadUser();
+loadHistory();
+loadLeaderboard();
+checkQueue();
 updateCountdown();
+pollTimer = setInterval(checkQueue, 3000);
+setInterval(updateCountdown, 15000);
+setInterval(rotateTip, 8000);

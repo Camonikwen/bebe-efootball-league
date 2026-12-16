@@ -49,6 +49,7 @@
     <div class="header">
         <div id="userInfo">Loading...</div>
         <div>
+            <a href="/community">Community</a>
             <a href="/rankings">Last phase</a>
             <a href="/logout">Logout</a>
         </div>
@@ -67,6 +68,19 @@
             <li>The higher-rated player sends the Friend Match code.</li>
         </ul>
         <div class="warn">This is an official match. If someone disconnects because of network, the win goes to whoever eFootball gives it to, no matter the score.</div>
+    </div>
+
+    <div class="card">
+        <h3>Your profile</h3>
+        <p class="sub">Add at least one. X, TikTok, or WhatsApp. Find Match saves it for you. Everyone can see it, so admin can reach winners.</p>
+        <input id="socialX" placeholder="X handle">
+        <input id="socialTiktok" placeholder="TikTok handle">
+        <input id="socialWhatsapp" placeholder="WhatsApp number">
+        <button id="saveProfileBtn" class="secondary">Save socials</button>
+        <p style="margin-top:12px;">Squad screenshot</p>
+        <input id="squadFile" type="file" accept="image/*">
+        <button id="saveSquadBtn" class="secondary">Upload squad</button>
+        <img id="squadPreview" class="squad hidden" alt="Your squad">
     </div>
 
     <button id="queueBtn">Find Match</button>
@@ -117,19 +131,6 @@
 
             <button id="forfeitBtn" class="secondary">Give opponent the win</button>
         </div>
-    </div>
-
-    <div class="card">
-        <h3>Your profile</h3>
-        <p class="sub">Add at least one. X, TikTok, or WhatsApp. You can add all three. Everyone can see it, so admin can reach winners. Find Match stays locked until one is saved.</p>
-        <input id="socialX" placeholder="X handle">
-        <input id="socialTiktok" placeholder="TikTok handle">
-        <input id="socialWhatsapp" placeholder="WhatsApp number">
-        <button id="saveProfileBtn">Save socials</button>
-        <p style="margin-top:12px;">Squad screenshot</p>
-        <input id="squadFile" type="file" accept="image/*">
-        <button id="saveSquadBtn" class="secondary">Upload squad</button>
-        <img id="squadPreview" class="squad hidden" alt="Your squad">
     </div>
 
     <div class="card">

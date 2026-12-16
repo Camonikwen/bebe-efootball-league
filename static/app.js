@@ -261,6 +261,14 @@ function showMatch(match) {
     document.getElementById('livePanel').classList.toggle('hidden', pending);
     if (pending) {
         document.getElementById('proceedTimer').textContent = String(match.proceed_left);
+        var note = document.getElementById('proceedNote');
+        var label = document.getElementById('proceedTimeLabel');
+        if (note) {
+            note.textContent = match.clock_started
+                ? 'Their name and rating stay hidden until you press Proceed.'
+                : 'Opponent found. Waiting for their phone to catch up. The 15 seconds start when it does.';
+        }
+        if (label) label.textContent = match.clock_started ? 'Time left to press Proceed' : 'Connecting';
         document.getElementById('beforeProceed').classList.toggle('hidden', !!match.you_ready);
         document.getElementById('afterProceed').classList.toggle('hidden', !match.you_ready);
         if (match.you_ready && match.opponent) fillOpponent(match, 'peekBox');
@@ -397,17 +405,21 @@ document.getElementById('queueBtn').onclick = async function () {
         await saveSocial(true);
     }
     var res = await fetch('/api/queue', { method: 'POST' });
+    var data = {};
+    try { data = await res.json(); } catch (err) {}
     if (!res.ok) {
-        var data = {};
-        try { data = await res.json(); } catch (err) {}
         if (data.match) {
             showMatch(data.match);
             return;
         }
-        alert(data.error || 'Could not queue');
+        alert(data.error || 'Could not queue. Wait a few seconds and press Find Match again.');
         return;
     }
-    checkQueue();
+    if (data.match) showMatch(data.match);
+    else {
+        showQueue();
+        checkQueue();
+    }
 };
 
 document.getElementById('leaveBtn').onclick = async function () {
@@ -559,7 +571,7 @@ loadHistory();
 loadLeaderboard();
 checkQueue();
 updateCountdown();
-pollTimer = setInterval(checkQueue, 3000);
+pollTimer = setInterval(checkQueue, 2000);
 setInterval(updateCountdown, 15000);
 setInterval(rotateTip, 8000);
 setInterval(function () {

@@ -1,6 +1,7 @@
 var currentMatch = null;
 var pollTimer = null;
 var meName = '';
+var meHasSocial = false;
 var lastMatchKey = '';
 var lastMsgId = 0;
 var audioOn = false;
@@ -74,6 +75,11 @@ async function loadUser() {
     document.getElementById('socialX').value = user.social_x || '';
     document.getElementById('socialTiktok').value = user.social_tiktok || '';
     document.getElementById('socialWhatsapp').value = user.social_whatsapp || '';
+    var waDigits = String(user.social_whatsapp || '').replace(/\D/g, '');
+    meHasSocial = (user.social_x || '').length >= 2 || (user.social_tiktok || '').length >= 2 || waDigits.length >= 8;
+    if (!meHasSocial) {
+        card.appendChild(el('div', 'warn', 'Add at least one social below and save it before you can find a match.'));
+    }
     var preview = document.getElementById('squadPreview');
     if (user.squad) {
         preview.src = user.squad;
@@ -336,6 +342,11 @@ async function rotateTip() {
 
 document.getElementById('queueBtn').onclick = async function () {
     unlockAudio();
+    if (!meHasSocial) {
+        alert('Add at least one social and press Save socials first. X, TikTok, or WhatsApp.');
+        document.getElementById('socialX').scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+    }
     var res = await fetch('/api/queue', { method: 'POST' });
     if (!res.ok) {
         var data = await res.json();
@@ -427,7 +438,7 @@ document.getElementById('forfeitBtn').onclick = async function () {
 };
 
 document.getElementById('saveProfileBtn').onclick = async function () {
-    await fetch('/api/profile', {
+    var res = await fetch('/api/profile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -436,6 +447,12 @@ document.getElementById('saveProfileBtn').onclick = async function () {
             social_whatsapp: document.getElementById('socialWhatsapp').value.trim()
         })
     });
+    var data = {};
+    try { data = await res.json(); } catch (err) {}
+    if (!res.ok) {
+        alert(data.error || 'Add at least one social.');
+        return;
+    }
     alert('Socials saved. Other players can see them.');
     loadUser();
     loadLeaderboard();

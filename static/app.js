@@ -3,6 +3,12 @@ let pollInterval = null;
 let proceedTimer = null;
 let matchTimer = null;
 
+function playSound(name) {
+    const audio = new Audio('/static/' + name + '.mp3');
+    audio.volume = 0.6;
+    audio.play().catch(() => {});
+}
+
 async function loadUser() {
     const res = await fetch('/api/me');
     const user = await res.json();
@@ -19,7 +25,7 @@ async function loadUser() {
         <div class="rating">${user.rating}</div>
         <div class="division">Division ${user.division}</div>
         <div class="stats">
-            <span>${user.wins}W</span> <span>${user.draws}D</span> <span>${user.losses}L</span>
+            <span>\( {user.wins}W</span> <span> \){user.draws}D</span> <span>${user.losses}L</span>
             <span>Streak: ${user.win_streak}</span>
         </div>
         ${badgesHtml}
@@ -60,6 +66,7 @@ function showQueue() {
 
 function showMatch(match) {
     currentMatch = match;
+    playSound('matchfound');
     document.getElementById('queueBtn').style.display = 'none';
     document.getElementById('leaveBtn').style.display = 'none';
     document.getElementById('queueStatus').style.display = 'none';
@@ -110,7 +117,7 @@ function startMatchTimer() {
         time--;
         const mins = Math.floor(time / 60);
         const secs = time % 60;
-        document.getElementById('matchTimer').textContent = `${mins.toString().padStart(2,'0')}:${secs.toString().padStart(2,'0')}`;
+        document.getElementById('matchTimer').textContent = `\( {mins.toString().padStart(2,'0')}: \){secs.toString().padStart(2,'0')}`;
         if (time <= 0) clearInterval(matchTimer);
     }, 1000);
 }
@@ -153,6 +160,7 @@ document.getElementById('sendBtn').onclick = async () => {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ message })
     });
+    playSound('message');
     input.value = '';
     loadMessages();
 };
@@ -177,6 +185,7 @@ document.getElementById('submitResultBtn').onclick = async () => {
         body: JSON.stringify({ score1: s1, score2: s2 })
     });
     if (res.ok) {
+        playSound('result');
         alert('Result submitted. Rating updated.');
         location.reload();
     } else {
@@ -211,25 +220,6 @@ loadLeaderboard();
 checkQueue();
 pollInterval = setInterval(checkQueue, 3000);
 
-
-async function checkLeague() {
-    const res = await fetch('/api/league/status');
-    const data = await res.json();
-    if (!data.open) {
-        document.getElementById('leagueClosed').style.display = 'block';
-        document.getElementById('queueBtn').style.display = 'none';
-    }
-}
-checkLeague();
-
-
-function playSound(type) {
-    // Placeholder - can be replaced with real audio files later
-    console.log('Sound:', type);
-    // Example: new Audio('/static/sounds/' + type + '.mp3').play().catch(()=>{});
-}
-
-
 async function updateCountdown() {
     const res = await fetch('/api/league/countdown');
     const data = await res.json();
@@ -246,7 +236,6 @@ async function updateCountdown() {
 setInterval(updateCountdown, 1000);
 updateCountdown();
 
-
 document.getElementById('disputeBtn')?.addEventListener('click', async () => {
     if (!currentMatch) return;
     if (confirm('Dispute this match?')) {
@@ -254,10 +243,3 @@ document.getElementById('disputeBtn')?.addEventListener('click', async () => {
         alert('Dispute raised. Admin will review.');
     }
 });
-
-
-function playSound(name) {
-    const audio = new Audio('/static/sounds/' + name + '.mp3');
-    audio.volume = 0.5;
-    audio.play().catch(() => {});
-}

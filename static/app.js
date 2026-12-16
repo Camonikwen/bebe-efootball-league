@@ -13,10 +13,6 @@ async function loadUser() {
     const res = await fetch('/api/me');
     const user = await res.json();
     document.getElementById('userInfo').textContent = user.username;
-    let badgesHtml = '';
-    if (user.badges && user.badges.length) {
-        badgesHtml = '<div class="badges">' + user.badges.map(b => `<span class="badge">${b}</span>`).join('') + '</div>';
-    }
     let socials = '';
     if (user.social_x) socials += `<div style="margin-top:6px;font-size:13px;color:#94a3b8;">X: @${user.social_x}</div>`;
     if (user.social_discord) socials += `<div style="font-size:13px;color:#94a3b8;">Discord: ${user.social_discord}</div>`;
@@ -28,7 +24,6 @@ async function loadUser() {
             <span>\( {user.wins}W</span> <span> \){user.draws}D</span> <span>${user.losses}L</span>
             <span>Streak: ${user.win_streak}</span>
         </div>
-        ${badgesHtml}
         ${socials}
     `;
 }
@@ -59,9 +54,6 @@ function showQueue() {
     document.getElementById('leaveBtn').style.display = 'block';
     document.getElementById('queueStatus').style.display = 'block';
     document.getElementById('matchPanel').style.display = 'none';
-    fetch('/api/tips').then(r => r.json()).then(d => {
-        document.getElementById('tipText').textContent = d.tip;
-    });
 }
 
 function showMatch(match) {
@@ -71,17 +63,16 @@ function showMatch(match) {
     document.getElementById('leaveBtn').style.display = 'none';
     document.getElementById('queueStatus').style.display = 'none';
     document.getElementById('matchPanel').style.display = 'block';
-    if (match.status === 'pending' || match.status === 'proceeding') {
+    if (match.status === 'pending') {
         document.getElementById('proceedPanel').style.display = 'block';
         document.getElementById('chatPanel').style.display = 'none';
         startProceedTimer();
     } else if (match.status === 'active') {
         document.getElementById('proceedPanel').style.display = 'none';
         document.getElementById('chatPanel').style.display = 'block';
-        const notice = match.code_sender
+        document.getElementById('codeNotice').textContent = match.code_sender
             ? 'You are sending the code. Create a Friend Match and paste the code here.'
             : 'Waiting for opponent to send the code.';
-        document.getElementById('codeNotice').textContent = notice;
         startMatchTimer();
         loadMessages();
     }
@@ -97,12 +88,13 @@ function hideAll() {
 }
 
 function startProceedTimer() {
-    let time = 6;
-    document.getElementById('proceedTimer').textContent = time;
+    let time = 10;
+    const el = document.getElementById('proceedTimer');
+    if (el) el.textContent = time;
     clearInterval(proceedTimer);
     proceedTimer = setInterval(() => {
         time--;
-        document.getElementById('proceedTimer').textContent = time;
+        if (el) el.textContent = time;
         if (time <= 0) {
             clearInterval(proceedTimer);
             hideAll();
@@ -117,7 +109,8 @@ function startMatchTimer() {
         time--;
         const mins = Math.floor(time / 60);
         const secs = time % 60;
-        document.getElementById('matchTimer').textContent = `\( {mins.toString().padStart(2,'0')}: \){secs.toString().padStart(2,'0')}`;
+        const el = document.getElementById('matchTimer');
+        if (el) el.textContent = `\( {mins.toString().padStart(2,'0')}: \){secs.toString().padStart(2,'0')}`;
         if (time <= 0) clearInterval(matchTimer);
     }, 1000);
 }
@@ -132,7 +125,7 @@ async function loadMessages() {
         </div>
     `).join('');
     const chat = document.getElementById('chatMessages');
-    chat.scrollTop = chat.scrollHeight;
+    if (chat) chat.scrollTop = chat.scrollHeight;
 }
 
 document.getElementById('queueBtn').onclick = async () => {
@@ -149,7 +142,19 @@ document.getElementById('proceedBtn').onclick = async () => {
     if (!currentMatch) return;
     await fetch(`/api/match/${currentMatch.id}/proceed`, { method: 'POST' });
     clearInterval(proceedTimer);
+    checkQueue();
 };
+
+document.getElementById('forfeitBtn')?.addEventListener('click', async () => {
+    if (!currentMatch) return;
+    if (confirm('Forfeit this match? Your opponent will automatically get the win.')) {
+        const res = await fetch(`/api/match/${currentMatch.id}/forfeit`, { method: 'POST' });
+        if (res.ok) {
+            alert('You forfeited. Opponent gets the win.');
+            location.reload();
+        }
+    }
+});
 
 document.getElementById('sendBtn').onclick = async () => {
     const input = document.getElementById('chatInput');
@@ -173,12 +178,6 @@ document.getElementById('submitResultBtn').onclick = async () => {
     if (!currentMatch) return;
     const s1 = parseInt(document.getElementById('score1').value) || 0;
     const s2 = parseInt(document.getElementById('score2').value) || 0;
-    const fileInput = document.getElementById('screenshot');
-    if (fileInput.files.length > 0) {
-        const form = new FormData();
-        form.append('file', fileInput.files[0]);
-        await fetch(`/api/match/${currentMatch.id}/screenshot`, { method: 'POST', body: form });
-    }
     const res = await fetch(`/api/match/${currentMatch.id}/result`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -189,7 +188,7 @@ document.getElementById('submitResultBtn').onclick = async () => {
         alert('Result submitted. Rating updated.');
         location.reload();
     } else {
-        alert('Failed to submit result');
+        alert('Failed');
     }
 };
 
@@ -228,18 +227,6 @@ async function updateCountdown() {
     const mins = Math.floor(data.remaining / 60);
     const secs = data.remaining % 60;
     el.textContent = data.label + ' ' + mins + 'm ' + secs + 's';
-    if (data.status === 'closed') {
-        document.getElementById('leagueClosed').style.display = 'block';
-        document.getElementById('queueBtn').style.display = 'none';
-    }
 }
 setInterval(updateCountdown, 1000);
 updateCountdown();
-
-document.getElementById('disputeBtn')?.addEventListener('click', async () => {
-    if (!currentMatch) return;
-    if (confirm('Dispute this match?')) {
-        await fetch(`/api/match/${currentMatch.id}/dispute`, { method: 'POST' });
-        alert('Dispute raised. Admin will review.');
-    }
-});

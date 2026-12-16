@@ -11,6 +11,9 @@ async function loadUser() {
     if (user.badges && user.badges.length) {
         badgesHtml = '<div class="badges">' + user.badges.map(b => `<span class="badge">${b}</span>`).join('') + '</div>';
     }
+    let socials = '';
+    if (user.social_x) socials += `<div style="margin-top:6px;font-size:13px;color:#94a3b8;">X: @${user.social_x}</div>`;
+    if (user.social_discord) socials += `<div style="font-size:13px;color:#94a3b8;">Discord: ${user.social_discord}</div>`;
     document.getElementById('playerCard').innerHTML = `
         <div class="username">${user.username}</div>
         <div class="rating">${user.rating}</div>
@@ -20,6 +23,7 @@ async function loadUser() {
             <span>Streak: ${user.win_streak}</span>
         </div>
         ${badgesHtml}
+        ${socials}
     `;
 }
 
@@ -180,7 +184,29 @@ document.getElementById('submitResultBtn').onclick = async () => {
     }
 };
 
+async function loadProfile() {
+    const res = await fetch('/api/me');
+    const user = await res.json();
+    if (user.social_x) document.getElementById('socialX').value = user.social_x;
+    if (user.social_discord) document.getElementById('socialDiscord').value = user.social_discord;
+}
+
+document.getElementById('saveProfileBtn').onclick = async () => {
+    const data = {
+        social_x: document.getElementById('socialX').value.trim(),
+        social_discord: document.getElementById('socialDiscord').value.trim()
+    };
+    await fetch('/api/profile', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(data)
+    });
+    alert('Profile saved');
+    loadUser();
+};
+
 loadUser();
+loadProfile();
 loadLeaderboard();
 checkQueue();
 pollInterval = setInterval(checkQueue, 3000);

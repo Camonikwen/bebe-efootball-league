@@ -30,8 +30,13 @@ WAT = timezone(timedelta(hours=1))
 ALLOWED_IMG = {'png', 'jpg', 'jpeg', 'webp', 'gif'}
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=20)
     conn.row_factory = sqlite3.Row
+    conn.execute('PRAGMA busy_timeout=20000')
+    try:
+        conn.execute('PRAGMA journal_mode=WAL')
+    except sqlite3.OperationalError:
+        pass
     return conn
 
 def add_col(conn, table, col, decl):
@@ -91,6 +96,9 @@ def init_db():
     ):
         add_col(conn, 'matches', col, decl)
     add_col(conn, 'queue', 'priority', 'INTEGER DEFAULT 0')
+    add_col(conn, 'matches', 'player1_seen', 'INTEGER DEFAULT 0')
+    add_col(conn, 'matches', 'player2_seen', 'INTEGER DEFAULT 0')
+    add_col(conn, 'matches', 'clock_started', 'INTEGER DEFAULT 0')
     conn.execute('''CREATE TABLE IF NOT EXISTS pair_skips (
         user_id INTEGER, skip_id INTEGER, until_at TEXT,
         PRIMARY KEY (user_id, skip_id))''')
@@ -415,6 +423,7 @@ def match_payload(conn, match, uid):
         'score1': match['score1'],
         'score2': match['score2'],
         'screenshot': ('/media/' + match['screenshot']) if match['screenshot'] else '',
+        'clock_started': bool(match['clock_started']) if 'clock_started' in match.keys() else False,
     }
     if match['status'] == 'pending' and not you_ready:
         return base
@@ -627,6 +636,35 @@ def api_history():
     return jsonify(rows)
 
 PROCEED_SECONDS = 15
+CONNECT_GRACE = 40
+
+def arm_proceed(conn, match_id, uid):
+    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    if not match or match['status'] != 'pending':
+        return
+    if 'player1_seen' not in match.keys():
+        return
+    if uid == match['player1_id']:
+        col = 'player1_seen'
+    elif uid == match['player2_id']:
+        col = 'player2_seen'
+    else:
+        return
+    if not match[col]:
+        conn.execute('UPDATE matches SET %s = 1 WHERE id = ?' % col, (match_id,))
+    fresh = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    if fresh['player1_seen'] and fresh['player2_seen'] and not fresh['clock_started']:
+        deadline = (datetime.now() + timedelta(seconds=PROCEED_SECONDS)).isoformat(timespec='seconds')
+        conn.execute('UPDATE matches SET proceed_deadline = ?, clock_started = 1 WHERE id = ?', (deadline, match_id))
+
+def present_match(conn, uid):
+    match = open_match_for(conn, uid)
+    if match and match['status'] == 'pending':
+        arm_proceed(conn, match['id'], uid)
+        match = open_match_for(conn, uid)
+    if not match:
+        return None
+    return match_payload(conn, match, uid)
 
 def requeue(conn, uid, priority=0):
     conn.execute('INSERT OR REPLACE INTO queue (user_id, joined_at, priority) VALUES (?, CURRENT_TIMESTAMP, ?)', (uid, priority))
@@ -660,7 +698,7 @@ def try_pair(conn, uid):
     opp = min(usable, key=lambda r: (-(r['priority'] or 0), abs(r['rating'] - me['rating']), r['user_id']))
     opp_id = opp['user_id']
     conn.execute('DELETE FROM queue WHERE user_id IN (?, ?)', (uid, opp_id))
-    proceed_deadline = (datetime.now() + timedelta(seconds=PROCEED_SECONDS)).isoformat(timespec='seconds')
+    proceed_deadline = (datetime.now() + timedelta(seconds=CONNECT_GRACE)).isoformat(timespec='seconds')
     conn.execute('''INSERT INTO matches
         (player1_id, player2_id, status, proceed_deadline, player1_ready, player2_ready)
         VALUES (?, ?, 'pending', ?, 0, 0)''', (uid, opp_id, proceed_deadline))
@@ -681,33 +719,46 @@ def release_to_search(conn, uid, other, cancelled_by):
 @app.route('/api/queue', methods=['POST', 'DELETE'])
 @login_required
 def queue():
-    conn = get_db()
-    sweep(conn)
-    uid = session['user_id']
-    if request.method == 'DELETE':
-        conn.execute('DELETE FROM queue WHERE user_id = ?', (uid,))
-        conn.commit()
-        conn.close()
-        return jsonify({'success': True})
-    existing = open_match_for(conn, uid)
-    if existing:
-        payload = match_payload(conn, existing, uid)
-        conn.commit()
-        conn.close()
-        return jsonify({'error': 'You already have a match', 'match': payload}), 400
-    if not is_league_open(conn):
-        conn.close()
-        return jsonify({'error': 'Phase ended. Matchmaking is closed.'}), 400
-    me = conn.execute('SELECT rating FROM users WHERE id = ?', (uid,)).fetchone()
-    if not me:
-        conn.close()
-        return jsonify({'error': 'Account missing'}), 400
-    conn.execute("DELETE FROM queue WHERE joined_at < datetime('now', '-5 minutes')")
-    requeue(conn, uid)
-    try_pair(conn, uid)
-    conn.commit()
-    conn.close()
-    return jsonify({'success': True})
+    last_error = 'Server is busy. Press Find Match again.'
+    for _attempt in (1, 2):
+        conn = get_db()
+        try:
+            sweep(conn)
+            uid = session['user_id']
+            if request.method == 'DELETE':
+                conn.execute('DELETE FROM queue WHERE user_id = ?', (uid,))
+                conn.commit()
+                conn.close()
+                return jsonify({'success': True})
+            existing = open_match_for(conn, uid)
+            if existing:
+                payload = present_match(conn, uid)
+                conn.commit()
+                conn.close()
+                return jsonify({'error': 'You already have a match', 'match': payload}), 400
+            if not is_league_open(conn):
+                conn.close()
+                return jsonify({'error': 'Phase ended. Matchmaking is closed.'}), 400
+            me = conn.execute('SELECT rating FROM users WHERE id = ?', (uid,)).fetchone()
+            if not me:
+                conn.close()
+                return jsonify({'error': 'Account missing'}), 400
+            conn.execute("DELETE FROM queue WHERE joined_at < datetime('now', '-5 minutes')")
+            requeue(conn, uid)
+            try_pair(conn, uid)
+            payload = present_match(conn, uid)
+            conn.commit()
+            conn.close()
+            return jsonify({'success': True, 'match': payload})
+        except Exception as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if _attempt == 1 and isinstance(exc, sqlite3.OperationalError):
+                continue
+            return jsonify({'error': 'Could not queue. Wait a few seconds and try again.', 'detail': str(exc)}), 500
+    return jsonify({'error': last_error}), 500
 
 @app.route('/api/queue/status')
 @login_required
@@ -718,6 +769,9 @@ def queue_status():
     notices = pull_notices(conn, uid)
     in_queue = conn.execute('SELECT 1 FROM queue WHERE user_id = ?', (uid,)).fetchone() is not None
     match = open_match_for(conn, uid)
+    if match and match['status'] == 'pending':
+        arm_proceed(conn, match['id'], uid)
+        match = open_match_for(conn, uid)
     conn.commit()
     payload = {'in_queue': in_queue, 'match': None, 'notices': notices}
     if match:

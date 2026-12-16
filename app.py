@@ -401,3 +401,30 @@ def auto_confirm(match_id):
         conn.commit()
     conn.close()
     return jsonify({'success': True})
+
+
+LEAGUE_OPEN = os.environ.get("LEAGUE_OPEN", "true").lower() == "true"
+OPEN_HOUR = int(os.environ.get("OPEN_HOUR", "0"))
+CLOSE_HOUR = int(os.environ.get("CLOSE_HOUR", "24"))
+
+def is_league_open():
+    if not LEAGUE_OPEN:
+        return False
+    hour = datetime.now().hour
+    if OPEN_HOUR <= CLOSE_HOUR:
+        return OPEN_HOUR <= hour < CLOSE_HOUR
+    return hour >= OPEN_HOUR or hour < CLOSE_HOUR
+
+@app.route('/api/league/status')
+def league_status():
+    return jsonify({'open': is_league_open()})
+
+
+@app.route('/admin/settings', methods=['POST'])
+@admin_required
+def admin_settings():
+    global LEAGUE_OPEN, OPEN_HOUR, CLOSE_HOUR
+    LEAGUE_OPEN = request.form.get('open') == 'on'
+    OPEN_HOUR = int(request.form.get('open_hour', 0))
+    CLOSE_HOUR = int(request.form.get('close_hour', 24))
+    return redirect(url_for('admin_dashboard'))

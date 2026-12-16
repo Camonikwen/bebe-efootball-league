@@ -213,12 +213,26 @@ function hideLobby() {
     currentMatch = null;
 }
 
+function badgeRow(list) {
+    if (!list || !list.length) return null;
+    var box = el('div', 'badges');
+    list.forEach(function (b) { box.appendChild(el('span', 'badge', b)); });
+    return box;
+}
+
 function fillOpponent(match, boxId) {
     var box = document.getElementById(boxId || 'opponentBox');
     clear(box);
+    var yours = badgeRow(match.your_badges);
+    if (yours) {
+        box.appendChild(el('div', 'sub', 'Your badges'));
+        box.appendChild(yours);
+    }
     box.appendChild(el('div', 'username', match.opponent));
     box.appendChild(el('div', 'points', String(match.opponent_rating)));
     box.appendChild(el('div', 'division', 'Division ' + match.opponent_division));
+    var theirs = badgeRow(match.opponent_badges);
+    if (theirs) box.appendChild(theirs);
     var bits = [];
     if (match.opponent_x) bits.push('X @' + match.opponent_x);
     if (match.opponent_tiktok) bits.push('TikTok @' + match.opponent_tiktok);

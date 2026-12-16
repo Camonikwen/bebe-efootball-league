@@ -210,3 +210,21 @@ loadProfile();
 loadLeaderboard();
 checkQueue();
 pollInterval = setInterval(checkQueue, 3000);
+
+
+async function checkLeague() {
+    const res = await fetch('/api/league/status');
+    const data = await res.json();
+    if (!data.open) {
+        document.getElementById('leagueClosed').style.display = 'block';
+        document.getElementById('queueBtn').style.display = 'none';
+    }
+}
+checkLeague();
+
+
+function playSound(type) {
+    // Placeholder - can be replaced with real audio files later
+    console.log('Sound:', type);
+    // Example: new Audio('/static/sounds/' + type + '.mp3').play().catch(()=>{});
+}

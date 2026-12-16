@@ -1,43 +1,92 @@
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for
-import sqlite3, os, hashlib, secrets, random
-from datetime import datetime, timedelta
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_from_directory
+import sqlite3, os, hashlib, secrets, random, html
+from datetime import datetime, timedelta, timezone
 from functools import wraps
+from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("BEBE_SECRET", secrets.token_hex(32))
-app.config['UPLOAD_FOLDER'] = 'uploads'
-app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
-os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 os.makedirs('data', exist_ok=True)
-DB_PATH = 'data/league.db'
-ADMIN_PIN = os.environ.get("BEBE_ADMIN_PIN", "246810")
+os.makedirs('data/uploads', exist_ok=True)
 
+def load_secret():
+    env = os.environ.get('BEBE_SECRET')
+    if env:
+        return env
+    path = 'data/secret.key'
+    if os.path.exists(path):
+        return open(path).read().strip()
+    key = secrets.token_hex(32)
+    open(path, 'w').write(key)
+    return key
+
+app.secret_key = load_secret()
+app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024
+DB_PATH = 'data/league.db'
+UPLOAD_DIR = 'data/uploads'
+ADMIN_PIN = os.environ.get('BEBE_ADMIN_PIN', '246810')
 OPEN_HOUR = 0
 CLOSE_HOUR = 24
-CURRENT_PHASE = "Phase 1"
+WAT = timezone(timedelta(hours=1))
+ALLOWED_IMG = {'png', 'jpg', 'jpeg', 'webp', 'gif'}
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
+def add_col(conn, table, col, decl):
+    have = [r['name'] for r in conn.execute('PRAGMA table_info(%s)' % table).fetchall()]
+    if col not in have:
+        conn.execute('ALTER TABLE %s ADD COLUMN %s %s' % (table, col, decl))
+
 def init_db():
     conn = get_db()
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS users (
+    conn.execute('''CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
         password_hash TEXT NOT NULL, rating INTEGER DEFAULT 1200, wins INTEGER DEFAULT 0,
         draws INTEGER DEFAULT 0, losses INTEGER DEFAULT 0, win_streak INTEGER DEFAULT 0,
         social_x TEXT, social_discord TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS matches (
+    conn.execute('''CREATE TABLE IF NOT EXISTS matches (
         id INTEGER PRIMARY KEY AUTOINCREMENT, player1_id INTEGER, player2_id INTEGER,
         status TEXT DEFAULT 'pending', score1 INTEGER, score2 INTEGER,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, match_deadline TIMESTAMP,
         FOREIGN KEY (player1_id) REFERENCES users(id), FOREIGN KEY (player2_id) REFERENCES users(id))''')
-    c.execute('''CREATE TABLE IF NOT EXISTS queue (user_id INTEGER PRIMARY KEY, joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS chat_messages (
+    conn.execute('''CREATE TABLE IF NOT EXISTS queue (user_id INTEGER PRIMARY KEY, joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS chat_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT, match_id INTEGER, user_id INTEGER, message TEXT,
         is_system INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS badges (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, code TEXT, label TEXT,
+        awarded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, code))''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS notices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, text TEXT,
+        seen INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS phase_standings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, phase TEXT, rank INTEGER, user_id INTEGER,
+        username TEXT, rating INTEGER, wins INTEGER, draws INTEGER, losses INTEGER,
+        saved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)''')
+    for col, decl in (
+        ('peak_division', 'INTEGER DEFAULT 3'),
+        ('squad_image', 'TEXT'),
+        ('clean_sheets', 'INTEGER DEFAULT 0'),
+        ('social_tiktok', 'TEXT'),
+        ('social_whatsapp', 'TEXT'),
+    ):
+        add_col(conn, 'users', col, decl)
+    for col, decl in (
+        ('player1_ready', 'INTEGER DEFAULT 0'),
+        ('player2_ready', 'INTEGER DEFAULT 0'),
+        ('proceed_deadline', 'TEXT'),
+        ('reported_by', 'INTEGER'),
+        ('confirm_deadline', 'TEXT'),
+        ('screenshot', 'TEXT'),
+        ('p1_delta', 'INTEGER DEFAULT 0'),
+        ('p2_delta', 'INTEGER DEFAULT 0'),
+        ('applied', 'INTEGER DEFAULT 0'),
+    ):
+        add_col(conn, 'matches', col, decl)
+    conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('phase', 'Phase 1')")
     conn.commit()
     conn.close()
 
@@ -47,51 +96,373 @@ def hash_password(password):
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if 'user_id' not in session: return redirect(url_for('login'))
+        if 'user_id' not in session:
+            return redirect(url_for('login'))
         return f(*args, **kwargs)
     return decorated
 
 def admin_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if not session.get('is_admin'): return redirect(url_for('admin_login'))
+        if not session.get('is_admin'):
+            return redirect(url_for('admin_login'))
         return f(*args, **kwargs)
     return decorated
 
+def now_wat():
+    return datetime.now(WAT).replace(tzinfo=None)
+
+def get_setting(conn, key, default=''):
+    row = conn.execute('SELECT value FROM settings WHERE key = ?', (key,)).fetchone()
+    return row['value'] if row and row['value'] else default
+
+def phase_end_dt(conn):
+    raw = get_setting(conn, 'phase_end', '')
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+def remaining_label(end):
+    if end is None:
+        return 'No phase end set yet. Matchmaking is open.'
+    secs = int((end - now_wat()).total_seconds())
+    if secs <= 0:
+        return 'Phase ended. Matchmaking is closed.'
+    mins = secs // 60
+    hours = secs // 3600
+    days = secs // 86400
+    if days >= 1:
+        return '%s min remaining (%s hr, %s days)' % (mins, hours, days)
+    return '%s min remaining (%s hr)' % (mins, hours)
+
+def is_league_open(conn):
+    end = phase_end_dt(conn)
+    if end is None:
+        return True
+    return now_wat() < end
+
+def snapshot_phase(conn, phase):
+    players = conn.execute('SELECT id, username, rating, wins, draws, losses FROM users ORDER BY rating DESC, wins DESC, id ASC').fetchall()
+    conn.execute('DELETE FROM phase_standings WHERE phase = ?', (phase,))
+    for i, p in enumerate(players, 1):
+        conn.execute('''INSERT INTO phase_standings
+            (phase, rank, user_id, username, rating, wins, draws, losses)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+            (phase, i, p['id'], p['username'], p['rating'], p['wins'], p['draws'], p['losses']))
+
 def get_division(rating):
     if rating >= 2000: return 1
-    elif rating >= 1600: return 2
-    elif rating >= 1200: return 3
-    elif rating >= 1000: return 4
-    elif rating >= 800: return 5
-    elif rating >= 600: return 6
-    else: return 7
+    if rating >= 1600: return 2
+    if rating >= 1200: return 3
+    if rating >= 1000: return 4
+    if rating >= 800: return 5
+    if rating >= 600: return 6
+    return 7
 
-def is_league_open():
-    hour = datetime.now().hour
-    if OPEN_HOUR <= CLOSE_HOUR:
-        return OPEN_HOUR <= hour < CLOSE_HOUR
-    return hour >= OPEN_HOUR or hour < CLOSE_HOUR
+def get_phase(conn):
+    row = conn.execute("SELECT value FROM settings WHERE key = 'phase'").fetchone()
+    return row['value'] if row else 'Phase 1'
 
-def update_ratings(winner_id, loser_id, is_draw=False):
-    conn = get_db()
-    if is_draw:
-        conn.execute('UPDATE users SET draws = draws + 1 WHERE id IN (?, ?)', (winner_id, loser_id))
+def elo_delta(my, opp, score):
+    expected = 1.0 / (1.0 + 10 ** ((opp - my) / 400.0))
+    k = 24 if my < 1200 else 32
+    change = int(round(k * (score - expected)))
+    if score >= 1 and change < 1:
+        change = 1
+    if score <= 0:
+        if change > -1:
+            change = -1
+        if my < 1200 and change < -8:
+            change = -8
+    return change
+
+def award(conn, uid, code, label):
+    conn.execute('INSERT OR IGNORE INTO badges (user_id, code, label) VALUES (?, ?, ?)', (uid, code, label))
+
+def refresh_badges(conn, uid):
+    u = conn.execute('SELECT * FROM users WHERE id = ?', (uid,)).fetchone()
+    if not u:
+        return
+    for n in (10, 15, 30, 50, 100):
+        if (u['wins'] or 0) >= n:
+            award(conn, uid, 'wins_%s' % n, '%s wins' % n)
+    for n in (3, 5, 10, 15):
+        if (u['win_streak'] or 0) >= n:
+            award(conn, uid, 'streak_%s' % n, '%s win streak' % n)
+    sheets = u['clean_sheets'] or 0
+    for n in (3, 5, 10):
+        if sheets >= n:
+            award(conn, uid, 'sheets_%s' % n, '%s clean sheets' % n)
+    div = get_division(u['rating'])
+    peak = u['peak_division'] if u['peak_division'] else div
+    if div < peak:
+        peak = div
+        conn.execute('UPDATE users SET peak_division = ? WHERE id = ?', (peak, uid))
+    for d in (3, 2, 1):
+        if peak <= d:
+            award(conn, uid, 'div_%s' % d, 'Division %s' % d)
+
+def user_badges(conn, uid):
+    rows = conn.execute('SELECT label FROM badges WHERE user_id = ? ORDER BY id', (uid,)).fetchall()
+    return [r['label'] for r in rows]
+
+def notify(conn, uid, text):
+    conn.execute('INSERT INTO notices (user_id, text) VALUES (?, ?)', (uid, text))
+
+def pull_notices(conn, uid):
+    rows = conn.execute('SELECT id, text FROM notices WHERE user_id = ? AND seen = 0 ORDER BY id', (uid,)).fetchall()
+    if rows:
+        conn.execute('UPDATE notices SET seen = 1 WHERE user_id = ? AND seen = 0', (uid,))
+    return [r['text'] for r in rows]
+
+def apply_scores(conn, match):
+    if match['applied']:
+        return
+    claimed = conn.execute("UPDATE matches SET applied = 1 WHERE id = ? AND applied = 0", (match['id'],)).rowcount
+    if not claimed:
+        return
+    p1 = conn.execute('SELECT * FROM users WHERE id = ?', (match['player1_id'],)).fetchone()
+    p2 = conn.execute('SELECT * FROM users WHERE id = ?', (match['player2_id'],)).fetchone()
+    s1 = match['score1'] or 0
+    s2 = match['score2'] or 0
+    if s1 > s2:
+        d1, d2 = elo_delta(p1['rating'], p2['rating'], 1), elo_delta(p2['rating'], p1['rating'], 0)
+        outcome = 'win'
+    elif s2 > s1:
+        d1, d2 = elo_delta(p1['rating'], p2['rating'], 0), elo_delta(p2['rating'], p1['rating'], 1)
+        outcome = 'loss'
     else:
-        conn.execute('UPDATE users SET rating = rating + 25, wins = wins + 1, win_streak = win_streak + 1 WHERE id = ?', (winner_id,))
-        conn.execute('UPDATE users SET rating = MAX(800, rating - 15), losses = losses + 1, win_streak = 0 WHERE id = ?', (loser_id,))
-    conn.commit()
-    conn.close()
+        d1, d2 = elo_delta(p1['rating'], p2['rating'], 0.5), elo_delta(p2['rating'], p1['rating'], 0.5)
+        outcome = 'draw'
+    new1 = max(1, p1['rating'] + d1)
+    new2 = max(1, p2['rating'] + d2)
+    d1 = new1 - p1['rating']
+    d2 = new2 - p2['rating']
+    if outcome == 'win':
+        conn.execute('UPDATE users SET rating = ?, wins = wins + 1, win_streak = win_streak + 1 WHERE id = ?', (new1, p1['id']))
+        conn.execute('UPDATE users SET rating = ?, losses = losses + 1, win_streak = 0 WHERE id = ?', (new2, p2['id']))
+        if s2 == 0:
+            conn.execute('UPDATE users SET clean_sheets = COALESCE(clean_sheets, 0) + 1 WHERE id = ?', (p1['id'],))
+    elif outcome == 'loss':
+        conn.execute('UPDATE users SET rating = ?, losses = losses + 1, win_streak = 0 WHERE id = ?', (new1, p1['id']))
+        conn.execute('UPDATE users SET rating = ?, wins = wins + 1, win_streak = win_streak + 1 WHERE id = ?', (new2, p2['id']))
+        if s1 == 0:
+            conn.execute('UPDATE users SET clean_sheets = COALESCE(clean_sheets, 0) + 1 WHERE id = ?', (p2['id'],))
+    else:
+        conn.execute('UPDATE users SET rating = ?, draws = draws + 1 WHERE id = ?', (new1, p1['id']))
+        conn.execute('UPDATE users SET rating = ?, draws = draws + 1 WHERE id = ?', (new2, p2['id']))
+    conn.execute('UPDATE matches SET status = ?, p1_delta = ?, p2_delta = ? WHERE id = ?', ('completed', d1, d2, match['id']))
+    refresh_badges(conn, p1['id'])
+    refresh_badges(conn, p2['id'])
+    notify(conn, p1['id'], 'Result confirmed. %s-%s. You %s.' % (s1, s2, ('+' if d1 >= 0 else '') + str(d1)))
+    notify(conn, p2['id'], 'Result confirmed. %s-%s. You %s.' % (s1, s2, ('+' if d2 >= 0 else '') + str(d2)))
+
+def sweep(conn):
+    now = datetime.now()
+    conn.execute("DELETE FROM queue WHERE joined_at < datetime('now', '-5 minutes')")
+    now_s = now.isoformat(timespec='seconds')
+    pending = conn.execute("SELECT * FROM matches WHERE status = 'pending'").fetchall()
+    for m in pending:
+        deadline = m['proceed_deadline']
+        if not deadline:
+            continue
+        try:
+            due = datetime.fromisoformat(deadline)
+        except ValueError:
+            continue
+        if now < due:
+            continue
+        if (m['player1_ready'] or 0) and (m['player2_ready'] or 0):
+            continue
+        conn.execute("UPDATE matches SET status = 'cancelled' WHERE id = ? AND status = 'pending'", (m['id'],))
+        notify(conn, m['player1_id'], 'No proceed. You are back in the lobby. No points lost.')
+        notify(conn, m['player2_id'], 'No proceed. You are back in the lobby. No points lost.')
+    active = conn.execute("SELECT * FROM matches WHERE status = 'active'").fetchall()
+    for m in active:
+        deadline = m['match_deadline']
+        if not deadline:
+            continue
+        try:
+            due = datetime.fromisoformat(deadline)
+        except ValueError:
+            continue
+        if now >= due:
+            conn.execute("UPDATE matches SET status = 'void' WHERE id = ? AND status = 'active'", (m['id'],))
+            notify(conn, m['player1_id'], 'Match void. 20 minutes ran out with no result.')
+            notify(conn, m['player2_id'], 'Match void. 20 minutes ran out with no result.')
+    reported = conn.execute("SELECT * FROM matches WHERE status = 'reported'").fetchall()
+    for m in reported:
+        deadline = m['confirm_deadline']
+        if not deadline:
+            continue
+        try:
+            due = datetime.fromisoformat(deadline)
+        except ValueError:
+            continue
+        if now >= due:
+            fresh = conn.execute('SELECT * FROM matches WHERE id = ?', (m['id'],)).fetchone()
+            if fresh and fresh['status'] == 'reported':
+                apply_scores(conn, fresh)
+
+def save_image(file_storage, prefix):
+    if not file_storage or not file_storage.filename:
+        return None
+    name = secure_filename(file_storage.filename)
+    ext = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
+    if ext not in ALLOWED_IMG:
+        return None
+    fname = '%s_%s.%s' % (prefix, secrets.token_hex(8), ext)
+    file_storage.save(os.path.join(UPLOAD_DIR, fname))
+    return fname
+
+def public_user(conn, u, include_private=False):
+    data = {
+        'username': u['username'],
+        'rating': u['rating'],
+        'division': get_division(u['rating']),
+        'social_x': u['social_x'] or '',
+        'social_tiktok': (u['social_tiktok'] or '') if 'social_tiktok' in u.keys() else '',
+        'social_whatsapp': (u['social_whatsapp'] or '') if 'social_whatsapp' in u.keys() else '',
+        'squad': ('/media/' + u['squad_image']) if u['squad_image'] else '',
+        'badges': user_badges(conn, u['id']),
+    }
+    if include_private:
+        played = (u['wins'] or 0) + (u['draws'] or 0) + (u['losses'] or 0)
+        data.update({
+            'wins': u['wins'], 'draws': u['draws'], 'losses': u['losses'],
+            'win_streak': u['win_streak'],
+            'clean_sheets': u['clean_sheets'] or 0,
+            'win_rate': round(100.0 * (u['wins'] or 0) / played, 1) if played else 0,
+        })
+    return data
+
+def open_match_for(conn, uid):
+    return conn.execute('''SELECT m.*, u1.username AS p1_name, u2.username AS p2_name,
+        u1.rating AS p1_rating, u2.rating AS p2_rating,
+        u1.social_x AS p1_x, u2.social_x AS p2_x,
+        u1.social_tiktok AS p1_tiktok, u2.social_tiktok AS p2_tiktok,
+        u1.social_whatsapp AS p1_whatsapp, u2.social_whatsapp AS p2_whatsapp,
+        u1.squad_image AS p1_squad, u2.squad_image AS p2_squad
+        FROM matches m
+        JOIN users u1 ON m.player1_id = u1.id
+        JOIN users u2 ON m.player2_id = u2.id
+        WHERE (m.player1_id = ? OR m.player2_id = ?)
+          AND m.status IN ('pending', 'active', 'reported', 'disputed')
+        ORDER BY m.id DESC LIMIT 1''', (uid, uid)).fetchone()
+
+def seconds_until(stamp):
+    if not stamp:
+        return 0
+    try:
+        due = datetime.fromisoformat(stamp)
+    except ValueError:
+        return 0
+    return max(0, int((due - datetime.now()).total_seconds()))
+
+def match_payload(conn, match, uid):
+    is_p1 = match['player1_id'] == uid
+    you_ready = bool(match['player1_ready']) if is_p1 else bool(match['player2_ready'])
+    both_ready = bool(match['player1_ready']) and bool(match['player2_ready'])
+    base = {
+        'id': match['id'],
+        'status': match['status'],
+        'you_ready': you_ready,
+        'both_ready': both_ready,
+        'proceed_left': seconds_until(match['proceed_deadline']) if match['status'] == 'pending' else 0,
+        'time_left': seconds_until(match['match_deadline']) if match['status'] in ('active', 'reported', 'disputed') else 0,
+        'confirm_left': seconds_until(match['confirm_deadline']) if match['status'] == 'reported' else 0,
+        'you_reported': match['reported_by'] == uid,
+        'score1': match['score1'],
+        'score2': match['score2'],
+        'screenshot': ('/media/' + match['screenshot']) if match['screenshot'] else '',
+    }
+    if match['status'] == 'pending' and not you_ready:
+        return base
+    if is_p1:
+        opp_name, opp_rating = match['p2_name'], match['p2_rating']
+        opp_x = match['p2_x']
+        opp_tiktok = match['p2_tiktok']
+        opp_whatsapp = match['p2_whatsapp']
+        opp_squad = match['p2_squad']
+        my_rating = match['p1_rating']
+        your_score, opp_score = match['score1'], match['score2']
+    else:
+        opp_name, opp_rating = match['p1_name'], match['p1_rating']
+        opp_x = match['p1_x']
+        opp_tiktok = match['p1_tiktok']
+        opp_whatsapp = match['p1_whatsapp']
+        opp_squad = match['p1_squad']
+        my_rating = match['p2_rating']
+        your_score, opp_score = match['score2'], match['score1']
+    you_send = my_rating > opp_rating or (my_rating == opp_rating and (is_p1))
+    if my_rating == opp_rating:
+        you_send = match['player1_id'] == uid
+    elif my_rating > opp_rating:
+        you_send = True
+    else:
+        you_send = False
+    base.update({
+        'opponent': opp_name,
+        'opponent_rating': opp_rating,
+        'opponent_division': get_division(opp_rating),
+        'opponent_x': opp_x or '',
+        'opponent_tiktok': opp_tiktok or '',
+        'opponent_whatsapp': opp_whatsapp or '',
+        'opponent_squad': ('/media/' + opp_squad) if opp_squad else '',
+        'you_send_code': you_send,
+        'your_score': your_score,
+        'opp_score': opp_score,
+    })
+    return base
+
+def history_rows(conn, uid, opponent_id=None):
+    q = '''SELECT m.*, u1.username AS p1_name, u2.username AS p2_name
+           FROM matches m
+           JOIN users u1 ON m.player1_id = u1.id
+           JOIN users u2 ON m.player2_id = u2.id
+           WHERE m.status = 'completed' AND (m.player1_id = ? OR m.player2_id = ?)'''
+    args = [uid, uid]
+    if opponent_id:
+        q += ' AND ((m.player1_id = ? AND m.player2_id = ?) OR (m.player1_id = ? AND m.player2_id = ?))'
+        args.extend([uid, opponent_id, opponent_id, uid])
+    q += ' ORDER BY m.id DESC LIMIT 30'
+    rows = conn.execute(q, args).fetchall()
+    out = []
+    for m in rows:
+        is_p1 = m['player1_id'] == uid
+        opp = m['p2_name'] if is_p1 else m['p1_name']
+        ys = m['score1'] if is_p1 else m['score2']
+        os_ = m['score2'] if is_p1 else m['score1']
+        delta = m['p1_delta'] if is_p1 else m['p2_delta']
+        if ys is None or os_ is None:
+            result = 'played'
+        elif ys > os_:
+            result = 'W'
+        elif ys < os_:
+            result = 'L'
+        else:
+            result = 'D'
+        out.append({
+            'id': m['id'], 'opponent': opp, 'your_score': ys, 'opp_score': os_,
+            'result': result, 'delta': delta or 0, 'when': m['created_at'],
+        })
+    return out
+
+init_db()
 
 @app.route('/')
 def index():
-    if 'user_id' in session: return redirect(url_for('dashboard'))
+    if 'user_id' in session:
+        return redirect(url_for('dashboard'))
     return render_template('index.html')
 
 @app.route('/register', methods=['GET', 'POST'])
 def register():
     if request.method == 'POST':
-        data = request.json
+        data = request.json or {}
         username = data.get('username', '').strip()
         email = data.get('email', '').strip().lower()
         password = data.get('password', '')
@@ -99,7 +470,7 @@ def register():
             return jsonify({'error': 'Invalid input'}), 400
         conn = get_db()
         try:
-            conn.execute('INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)',
+            conn.execute('INSERT INTO users (username, email, password_hash, peak_division) VALUES (?, ?, ?, 3)',
                          (username, email, hash_password(password)))
             conn.commit()
             user = conn.execute('SELECT id FROM users WHERE username = ?', (username,)).fetchone()
@@ -115,7 +486,7 @@ def register():
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
-        data = request.json
+        data = request.json or {}
         username = data.get('username', '').strip()
         password = data.get('password', '')
         conn = get_db()
@@ -139,85 +510,158 @@ def logout():
 def dashboard():
     return render_template('dashboard.html')
 
+@app.route('/media/<path:name>')
+def media(name):
+    return send_from_directory(UPLOAD_DIR, os.path.basename(name))
+
 @app.route('/api/me')
 @login_required
 def api_me():
     conn = get_db()
     user = conn.execute('SELECT * FROM users WHERE id = ?', (session['user_id'],)).fetchone()
+    refresh_badges(conn, user['id'])
+    conn.commit()
+    user = conn.execute('SELECT * FROM users WHERE id = ?', (session['user_id'],)).fetchone()
+    phase = get_phase(conn)
+    data = public_user(conn, user, include_private=True)
+    data['phase'] = phase
     conn.close()
-    return jsonify({
-        'username': user['username'], 'rating': user['rating'], 'division': get_division(user['rating']),
-        'wins': user['wins'], 'draws': user['draws'], 'losses': user['losses'],
-        'win_streak': user['win_streak'], 'social_x': user['social_x'] or '', 'social_discord': user['social_discord'] or '',
-        'phase': CURRENT_PHASE
-    })
+    return jsonify(data)
+
+@app.route('/api/player')
+def api_player():
+    name = (request.args.get('name') or '').strip()
+    conn = get_db()
+    user = conn.execute('SELECT * FROM users WHERE username = ?', (name,)).fetchone()
+    if not user:
+        conn.close()
+        return jsonify({'error': 'Not found'}), 404
+    data = public_user(conn, user, include_private=False)
+    conn.close()
+    return jsonify(data)
 
 @app.route('/api/profile', methods=['POST'])
 @login_required
 def update_profile():
-    data = request.json
+    data = request.json or {}
     conn = get_db()
-    conn.execute('UPDATE users SET social_x = ?, social_discord = ? WHERE id = ?',
-                 (data.get('social_x', ''), data.get('social_discord', ''), session['user_id']))
+    conn.execute('UPDATE users SET social_x = ?, social_tiktok = ?, social_whatsapp = ? WHERE id = ?',
+                 ((data.get('social_x') or '').strip().lstrip('@'),
+                  (data.get('social_tiktok') or '').strip().lstrip('@'),
+                  (data.get('social_whatsapp') or '').strip(),
+                  session['user_id']))
     conn.commit()
     conn.close()
     return jsonify({'success': True})
+
+@app.route('/api/squad', methods=['POST'])
+@login_required
+def upload_squad():
+    fname = save_image(request.files.get('squad'), 'squad%s' % session['user_id'])
+    if not fname:
+        return jsonify({'error': 'Upload a png or jpg of your squad'}), 400
+    conn = get_db()
+    conn.execute('UPDATE users SET squad_image = ? WHERE id = ?', (fname, session['user_id']))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True, 'squad': '/media/' + fname})
+
+@app.route('/api/history')
+@login_required
+def api_history():
+    opp_name = (request.args.get('opponent') or '').strip()
+    conn = get_db()
+    opp_id = None
+    if opp_name:
+        row = conn.execute('SELECT id FROM users WHERE username = ?', (opp_name,)).fetchone()
+        if not row:
+            conn.close()
+            return jsonify([])
+        opp_id = row['id']
+    rows = history_rows(conn, session['user_id'], opp_id)
+    conn.close()
+    return jsonify(rows)
 
 @app.route('/api/queue', methods=['POST', 'DELETE'])
 @login_required
 def queue():
     conn = get_db()
+    sweep(conn)
     uid = session['user_id']
-    if request.method == 'POST':
-        conn.execute("DELETE FROM queue WHERE joined_at < datetime('now', '-5 minutes')")
-        conn.execute('INSERT OR REPLACE INTO queue (user_id) VALUES (?)', (uid,))
-        conn.commit()
-        opponent = conn.execute('SELECT user_id FROM queue WHERE user_id != ? ORDER BY joined_at LIMIT 1', (uid,)).fetchone()
-        if opponent:
-            opp_id = opponent['user_id']
-            conn.execute('DELETE FROM queue WHERE user_id IN (?, ?)', (uid, opp_id))
-            deadline = (datetime.now() + timedelta(minutes=20)).isoformat()
-            conn.execute('INSERT INTO matches (player1_id, player2_id, match_deadline, status) VALUES (?, ?, ?, ?)',
-                         (uid, opp_id, deadline, 'pending'))
-            conn.commit()
-        conn.close()
-        return jsonify({'success': True})
-    else:
+    if request.method == 'DELETE':
         conn.execute('DELETE FROM queue WHERE user_id = ?', (uid,))
         conn.commit()
         conn.close()
         return jsonify({'success': True})
+    existing = open_match_for(conn, uid)
+    if existing:
+        conn.commit()
+        conn.close()
+        return jsonify({'error': 'You already have a match'}), 400
+    if not is_league_open(conn):
+        conn.close()
+        return jsonify({'error': 'Phase ended. Matchmaking is closed.'}), 400
+    conn.execute("DELETE FROM queue WHERE joined_at < datetime('now', '-5 minutes')")
+    conn.execute('INSERT OR REPLACE INTO queue (user_id, joined_at) VALUES (?, CURRENT_TIMESTAMP)', (uid,))
+    me = conn.execute('SELECT rating FROM users WHERE id = ?', (uid,)).fetchone()
+    candidates = conn.execute('''SELECT q.user_id, u.rating FROM queue q
+        JOIN users u ON u.id = q.user_id WHERE q.user_id != ?''', (uid,)).fetchall()
+    conn.commit()
+    if candidates:
+        opp = min(candidates, key=lambda r: (abs(r['rating'] - me['rating']), r['user_id']))
+        opp_id = opp['user_id']
+        busy = open_match_for(conn, opp_id)
+        if not busy:
+            conn.execute('DELETE FROM queue WHERE user_id IN (?, ?)', (uid, opp_id))
+            proceed_deadline = (datetime.now() + timedelta(seconds=10)).isoformat(timespec='seconds')
+            conn.execute('''INSERT INTO matches
+                (player1_id, player2_id, status, proceed_deadline, player1_ready, player2_ready)
+                VALUES (?, ?, 'pending', ?, 0, 0)''', (uid, opp_id, proceed_deadline))
+            conn.commit()
+    conn.close()
+    return jsonify({'success': True})
 
 @app.route('/api/queue/status')
 @login_required
 def queue_status():
     conn = get_db()
+    sweep(conn)
     uid = session['user_id']
+    notices = pull_notices(conn, uid)
     in_queue = conn.execute('SELECT 1 FROM queue WHERE user_id = ?', (uid,)).fetchone() is not None
-    match = conn.execute('''SELECT m.*, u1.username as p1_name, u2.username as p2_name
-        FROM matches m JOIN users u1 ON m.player1_id = u1.id JOIN users u2 ON m.player2_id = u2.id
-        WHERE (m.player1_id = ? OR m.player2_id = ?) AND m.status IN ('pending', 'active')
-        ORDER BY m.id DESC LIMIT 1''', (uid, uid)).fetchone()
-    conn.close()
+    match = open_match_for(conn, uid)
+    conn.commit()
+    payload = {'in_queue': in_queue, 'match': None, 'notices': notices}
     if match:
-        is_p1 = match['player1_id'] == uid
-        return jsonify({
-            'match': {
-                'id': match['id'],
-                'status': match['status'],
-                'opponent': match['p2_name'] if is_p1 else match['p1_name'],
-                'code_sender': is_p1,
-                'deadline': match['match_deadline']
-            },
-            'in_queue': False
-        })
-    return jsonify({'in_queue': in_queue, 'match': None})
+        payload['match'] = match_payload(conn, match, uid)
+        payload['in_queue'] = False
+    conn.close()
+    return jsonify(payload)
 
 @app.route('/api/match/<int:match_id>/proceed', methods=['POST'])
 @login_required
 def proceed_match(match_id):
     conn = get_db()
-    conn.execute("UPDATE matches SET status = 'active' WHERE id = ? AND status = 'pending'", (match_id,))
+    sweep(conn)
+    uid = session['user_id']
+    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    if not match or match['status'] != 'pending':
+        conn.commit()
+        conn.close()
+        return jsonify({'error': 'Match is no longer waiting'}), 400
+    if uid == match['player1_id']:
+        conn.execute('UPDATE matches SET player1_ready = 1 WHERE id = ?', (match_id,))
+    elif uid == match['player2_id']:
+        conn.execute('UPDATE matches SET player2_ready = 1 WHERE id = ?', (match_id,))
+    else:
+        conn.close()
+        return jsonify({'error': 'Not your match'}), 403
+    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    if match['player1_ready'] and match['player2_ready']:
+        deadline = (datetime.now() + timedelta(minutes=20)).isoformat(timespec='seconds')
+        conn.execute("UPDATE matches SET status = 'active', match_deadline = ? WHERE id = ?", (deadline, match_id))
+        conn.execute('INSERT INTO chat_messages (match_id, user_id, message, is_system) VALUES (?, ?, ?, 1)',
+                     (match_id, match['player1_id'], 'Both players proceeded. You have 20 minutes. The higher-rated player sends the Friend Match code.'))
     conn.commit()
     conn.close()
     return jsonify({'success': True})
@@ -225,21 +669,79 @@ def proceed_match(match_id):
 @app.route('/api/match/<int:match_id>/result', methods=['POST'])
 @login_required
 def submit_result(match_id):
-    data = request.json
-    score1 = int(data.get('score1', 0))
-    score2 = int(data.get('score2', 0))
     conn = get_db()
+    sweep(conn)
+    uid = session['user_id']
     match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
-    if not match or match['status'] not in ('active', 'pending'):
+    if not match or match['status'] != 'active':
         conn.close()
-        return jsonify({'error': 'Invalid'}), 400
-    conn.execute('UPDATE matches SET score1 = ?, score2 = ?, status = ? WHERE id = ?', (score1, score2, 'completed', match_id))
-    if score1 > score2:
-        update_ratings(match['player1_id'], match['player2_id'])
-    elif score2 > score1:
-        update_ratings(match['player2_id'], match['player1_id'])
+        return jsonify({'error': 'Match is not ready for a result'}), 400
+    if uid not in (match['player1_id'], match['player2_id']):
+        conn.close()
+        return jsonify({'error': 'Not your match'}), 403
+    if request.content_type and 'multipart/form-data' in request.content_type:
+        score_me = int(request.form.get('score_me') or 0)
+        score_opp = int(request.form.get('score_opp') or 0)
+        shot = save_image(request.files.get('screenshot'), 'shot%s' % match_id)
     else:
-        update_ratings(match['player1_id'], match['player2_id'], is_draw=True)
+        data = request.json or {}
+        score_me = int(data.get('score_me') or data.get('score1') or 0)
+        score_opp = int(data.get('score_opp') or data.get('score2') or 0)
+        shot = None
+    if uid == match['player1_id']:
+        s1, s2 = score_me, score_opp
+    else:
+        s1, s2 = score_opp, score_me
+    confirm = (datetime.now() + timedelta(minutes=2)).isoformat(timespec='seconds')
+    conn.execute('''UPDATE matches SET score1 = ?, score2 = ?, status = 'reported',
+                    reported_by = ?, confirm_deadline = ?, screenshot = COALESCE(?, screenshot)
+                    WHERE id = ?''', (s1, s2, uid, confirm, shot, match_id))
+    conn.execute('INSERT INTO chat_messages (match_id, user_id, message, is_system) VALUES (?, ?, ?, 1)',
+                 (match_id, uid, 'Result posted. Opponent has 2 minutes to agree or dispute. If they do nothing, this score stands.'))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+@app.route('/api/match/<int:match_id>/agree', methods=['POST'])
+@login_required
+def agree_result(match_id):
+    conn = get_db()
+    uid = session['user_id']
+    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    if not match or match['status'] != 'reported':
+        conn.close()
+        return jsonify({'error': 'Nothing to confirm'}), 400
+    if uid not in (match['player1_id'], match['player2_id']):
+        conn.close()
+        return jsonify({'error': 'Not your match'}), 403
+    if match['reported_by'] == uid:
+        conn.close()
+        return jsonify({'error': 'Waiting for your opponent'}), 400
+    apply_scores(conn, match)
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+@app.route('/api/match/<int:match_id>/dispute', methods=['POST'])
+@login_required
+def raise_dispute(match_id):
+    conn = get_db()
+    uid = session['user_id']
+    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    if not match or match['status'] not in ('reported', 'active', 'completed'):
+        conn.close()
+        return jsonify({'error': 'Cannot dispute this match'}), 400
+    if uid not in (match['player1_id'], match['player2_id']):
+        conn.close()
+        return jsonify({'error': 'Not your match'}), 403
+    if match['status'] == 'completed' and match['applied']:
+        conn.close()
+        return jsonify({'error': 'Already confirmed. Message admin.'}), 400
+    conn.execute("UPDATE matches SET status = 'disputed' WHERE id = ?", (match_id,))
+    conn.execute('INSERT INTO chat_messages (match_id, user_id, message, is_system) VALUES (?, ?, ?, 1)',
+                 (match_id, uid, 'Disputed. Ratings are on hold until admin sets the score.'))
+    notify(conn, match['player1_id'], 'Match #%s was disputed. Waiting for admin.' % match_id)
+    notify(conn, match['player2_id'], 'Match #%s was disputed. Waiting for admin.' % match_id)
     conn.commit()
     conn.close()
     return jsonify({'success': True})
@@ -248,77 +750,122 @@ def submit_result(match_id):
 @login_required
 def forfeit_match(match_id):
     conn = get_db()
+    uid = session['user_id']
     match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
-    if not match or match['status'] not in ('pending', 'active'):
+    if not match or match['status'] != 'active':
         conn.close()
-        return jsonify({'error': 'Invalid'}), 400
-    if match['player1_id'] == session['user_id']:
-        winner_id = match['player2_id']
-        loser_id = match['player1_id']
+        return jsonify({'error': 'You can only give the win after both players have proceeded'}), 400
+    if uid == match['player1_id']:
+        s1, s2 = 0, 3
+    elif uid == match['player2_id']:
+        s1, s2 = 3, 0
     else:
-        winner_id = match['player1_id']
-        loser_id = match['player2_id']
-    conn.execute("UPDATE matches SET status = 'completed', score1 = 0, score2 = 3 WHERE id = ?", (match_id,))
-    update_ratings(winner_id, loser_id)
+        conn.close()
+        return jsonify({'error': 'Not your match'}), 403
+    conn.execute('UPDATE matches SET score1 = ?, score2 = ?, status = ? WHERE id = ?', (s1, s2, 'reported', match_id))
+    fresh = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    apply_scores(conn, fresh)
     conn.commit()
     conn.close()
-    return jsonify({'success': True, 'message': 'You forfeited. Opponent awarded the win.'})
+    return jsonify({'success': True})
 
 @app.route('/api/match/<int:match_id>/messages', methods=['GET', 'POST'])
 @login_required
 def match_messages(match_id):
     conn = get_db()
+    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    if not match or session['user_id'] not in (match['player1_id'], match['player2_id']):
+        conn.close()
+        return jsonify({'error': 'Not your match'}), 403
     if request.method == 'POST':
-        data = request.json
-        conn.execute('INSERT INTO chat_messages (match_id, user_id, message) VALUES (?, ?, ?)',
-                     (match_id, session['user_id'], data.get('message', '')))
-        conn.commit()
+        data = request.json or {}
+        text = (data.get('message') or '').strip()
+        if text:
+            conn.execute('INSERT INTO chat_messages (match_id, user_id, message) VALUES (?, ?, ?)',
+                         (match_id, session['user_id'], text[:500]))
+            conn.commit()
         conn.close()
         return jsonify({'success': True})
     messages = conn.execute('''SELECT cm.*, u.username FROM chat_messages cm
         JOIN users u ON cm.user_id = u.id WHERE cm.match_id = ? ORDER BY cm.id''', (match_id,)).fetchall()
     conn.close()
-    return jsonify([{'username': m['username'], 'message': m['message'], 'is_system': bool(m['is_system'])} for m in messages])
+    return jsonify([{'id': m['id'], 'username': m['username'], 'message': m['message'], 'is_system': bool(m['is_system'])} for m in messages])
 
 @app.route('/api/tips')
 def tips():
     tips_list = [
-        "Form is set to Accelerate for both teams.",
-        "No Smart Assist. Screenshot your gameplay.",
-        "Match is 6 minutes. You have 20 minutes total.",
-        "If opponent disconnects, screenshot and submit."
+        'Form is Excellent for both teams.',
+        'No Smart Assist. Screenshot your gameplay.',
+        'The match is 6 minutes. You have 20 minutes once you both proceed.',
+        'No extra time. No penalties.',
+        'If they disconnect, the win goes to whoever eFootball gives it to.',
+        'The higher-rated player creates the Friend Match and sends the code.',
     ]
     return jsonify({'tip': random.choice(tips_list)})
 
 @app.route('/api/league/countdown')
 def league_countdown():
-    now = datetime.now()
-    if is_league_open():
-        close_time = now.replace(hour=CLOSE_HOUR % 24, minute=0, second=0, microsecond=0)
-        if close_time <= now: close_time += timedelta(days=1)
-        remaining = int((close_time - now).total_seconds())
-        return jsonify({'status': 'open', 'remaining': remaining, 'label': 'Closes in', 'phase': CURRENT_PHASE})
+    conn = get_db()
+    phase = get_phase(conn)
+    end = phase_end_dt(conn)
+    label = remaining_label(end)
+    open_now = is_league_open(conn)
+    conn.close()
+    remaining = 0
+    if end is not None:
+        remaining = max(0, int((end - now_wat()).total_seconds()))
+    return jsonify({
+        'status': 'open' if open_now else 'closed',
+        'remaining': remaining,
+        'label': label,
+        'phase': phase,
+    })
+
+@app.route('/rankings')
+def rankings_page():
+    conn = get_db()
+    phases = conn.execute('SELECT phase, MAX(saved_at) AS saved FROM phase_standings GROUP BY phase ORDER BY saved DESC').fetchall()
+    want = (request.args.get('phase') or '').strip()
+    if not want and phases:
+        want = phases[0]['phase']
+    rows = []
+    if want:
+        rows = conn.execute('SELECT rank, username, rating, wins, draws, losses FROM phase_standings WHERE phase = ? ORDER BY rank', (want,)).fetchall()
+    conn.close()
+    e = html.escape
+    page = ["<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width'><title>Last phase</title><style>body{background:#0b1220;color:#e2e8f0;font-family:system-ui,sans-serif;padding:16px}a{color:#93c5fd;text-decoration:none}table{width:100%;border-collapse:collapse;margin-top:12px}th,td{border-bottom:1px solid #243044;padding:10px 6px;text-align:left}th{color:#94a3b8;font-size:13px}.box{background:#162033;border-radius:16px;padding:16px;margin-top:12px}select,button{padding:10px;margin-top:8px;background:#0b1220;color:#fff;border:1px solid #334155;border-radius:8px}</style></head><body>"]
+    page.append('<a href="/dashboard">Back</a><h2>Last phase ranking</h2>')
+    page.append('<p style="color:#94a3b8">This page keeps the table from a finished phase. A new phase sends everyone back to 1200 on the live leaderboard.</p>')
+    if not phases:
+        page.append('<div class="box">No finished phase yet. When you start a new phase in Admin, this page keeps the ranking from the one that just ended.</div>')
     else:
-        open_time = now.replace(hour=OPEN_HOUR, minute=0, second=0, microsecond=0)
-        if open_time <= now: open_time += timedelta(days=1)
-        remaining = int((open_time - now).total_seconds())
-        return jsonify({'status': 'closed', 'remaining': remaining, 'label': 'Opens in', 'phase': CURRENT_PHASE})
+        page.append('<form method="get"><select name="phase" onchange="this.form.submit()">')
+        for p in phases:
+            selected = ' selected' if p['phase'] == want else ''
+            page.append('<option value="%s"%s>%s</option>' % (e(p['phase']), selected, e(p['phase'])))
+        page.append('</select></form>')
+        page.append('<div class="box"><h3>%s</h3><table><tr><th>#</th><th>Player</th><th>Rating</th><th>W</th><th>D</th><th>L</th></tr>' % e(want))
+        for r in rows:
+            page.append('<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>' % (
+                r['rank'], e(r['username']), r['rating'], r['wins'], r['draws'], r['losses']))
+        page.append('</table></div>')
+    page.append('</body></html>')
+    return ''.join(page)
 
 @app.route('/api/leaderboard')
 def leaderboard():
     conn = get_db()
-    players = conn.execute('SELECT username, rating FROM users ORDER BY rating DESC LIMIT 100').fetchall()
+    players = conn.execute('SELECT username, rating, social_x, social_tiktok, social_whatsapp FROM users ORDER BY rating DESC, wins DESC LIMIT 100').fetchall()
     conn.close()
-    return jsonify([{'rank': i+1, 'username': p['username'], 'rating': p['rating'], 'division': get_division(p['rating'])} for i, p in enumerate(players)])
-
-@app.route('/api/match/<int:match_id>/dispute', methods=['POST'])
-@login_required
-def raise_dispute(match_id):
-    conn = get_db()
-    conn.execute("UPDATE matches SET status = 'disputed' WHERE id = ?", (match_id,))
-    conn.commit()
-    conn.close()
-    return jsonify({'success': True})
+    return jsonify([{
+        'rank': i + 1,
+        'username': p['username'],
+        'rating': p['rating'],
+        'division': get_division(p['rating']),
+        'social_x': p['social_x'] or '',
+        'social_tiktok': p['social_tiktok'] or '',
+        'social_whatsapp': p['social_whatsapp'] or '',
+    } for i, p in enumerate(players)])
 
 @app.route('/admin/login', methods=['GET', 'POST'])
 def admin_login():
@@ -326,40 +873,200 @@ def admin_login():
         if request.form.get('pin') == ADMIN_PIN:
             session['is_admin'] = True
             return redirect(url_for('admin_dashboard'))
-        return "Wrong PIN", 401
-    return '''<form method="post" style="max-width:320px;margin:40px auto;color:#e2e8f0;background:#1e293b;padding:24px;border-radius:12px;">
-        <h2>Admin</h2><input name="pin" type="password" placeholder="PIN" required style="width:100%;padding:12px;margin:12px 0;background:#0f172a;color:#fff;border:1px solid #334155;">
-        <button type="submit" style="width:100%;padding:12px;background:#3b82f6;color:#fff;border:none;">Login</button></form>'''
+        return 'Wrong PIN', 401
+    return '''<form method="post" style="max-width:320px;margin:40px auto;color:#e2e8f0;background:#1e293b;padding:24px;border-radius:12px;font-family:sans-serif;">
+        <h2>Admin</h2><input name="pin" type="password" placeholder="PIN" required style="width:100%;padding:12px;margin:12px 0;background:#0f172a;color:#fff;border:1px solid #334155;border-radius:8px;">
+        <button type="submit" style="width:100%;padding:12px;background:#3b82f6;color:#fff;border:none;border-radius:8px;">Login</button></form>'''
 
 @app.route('/admin')
 @admin_required
 def admin_dashboard():
     conn = get_db()
-    users = conn.execute('SELECT username, rating, wins, draws, losses FROM users ORDER BY rating DESC').fetchall()
-    matches = conn.execute('SELECT id, status, score1, score2 FROM matches ORDER BY id DESC LIMIT 20').fetchall()
+    sweep(conn)
+    conn.commit()
+    phase = get_phase(conn)
+    end = phase_end_dt(conn)
+    end_label = remaining_label(end)
+    end_value = get_setting(conn, 'phase_end', '')
+    q = (request.args.get('q') or '').strip()
+    users = conn.execute('SELECT id, username, rating, wins, draws, losses FROM users ORDER BY rating DESC').fetchall()
+    if q:
+        needle = q.lower()
+        users = [u for u in users if needle in u['username'].lower() or needle == str(u['id'])]
+    else:
+        users = users[:50]
+    match_sql = '''SELECT m.id, m.status, m.score1, m.score2, m.screenshot, u1.username AS p1, u2.username AS p2
+        FROM matches m JOIN users u1 ON m.player1_id = u1.id JOIN users u2 ON m.player2_id = u2.id'''
+    if q.isdigit():
+        matches = conn.execute(match_sql + ' WHERE m.id = ? OR u1.username LIKE ? OR u2.username LIKE ? ORDER BY m.id DESC LIMIT 100',
+                               (int(q), '%' + q + '%', '%' + q + '%')).fetchall()
+    elif q:
+        matches = conn.execute(match_sql + ' WHERE u1.username LIKE ? OR u2.username LIKE ? ORDER BY m.id DESC LIMIT 100',
+                               ('%' + q + '%', '%' + q + '%')).fetchall()
+    else:
+        matches = conn.execute(match_sql + ' ORDER BY m.id DESC LIMIT 40').fetchall()
+    disputes = [m for m in matches if m['status'] == 'disputed']
     conn.close()
-    html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width'><style>body{background:#0f172a;color:#e2e8f0;font-family:sans-serif;padding:16px}table{width:100%;border-collapse:collapse;margin:12px 0}th,td{border:1px solid #334155;padding:8px}th{background:#1e293b}a{color:#3b82f6}input,button{padding:8px;margin:4px}</style></head><body>"
-    html += f"<h2>Admin — {CURRENT_PHASE}</h2><a href='/admin/logout'>Logout</a>"
-    html += "<h3>Reset Phase</h3>"
-    html += "<form method='post' action='/admin/reset_phase'><input name='phase_name' placeholder='New Phase Name' required><button>Reset All to 1200</button></form>"
-    html += "<h3>Players</h3><table><tr><th>User</th><th>Rating</th><th>W</th><th>D</th><th>L</th></tr>"
-    for u in users:
-        html += f"<tr><td>{u['username']}</td><td>{u['rating']}</td><td>{u['wins']}</td><td>{u['draws']}</td><td>{u['losses']}</td></tr>"
-    html += "</table><h3>Recent Matches</h3><table><tr><th>ID</th><th>Status</th><th>Score</th></tr>"
+    e = html.escape
+    def score_form(m):
+        shot = ''
+        if m['screenshot']:
+            shot = ' · <a href="/media/%s" target="_blank">Open screenshot</a>' % e(m['screenshot'])
+        s1 = 0 if m['score1'] is None else m['score1']
+        s2 = 0 if m['score2'] is None else m['score2']
+        return (
+            '<div class="box"><b>#%s</b> %s vs %s · %s · posted %s-%s%s'
+            '<form method="post" action="/admin/resolve">'
+            '<input type="hidden" name="match_id" value="%s">'
+            '%s <input name="score1" type="number" value="%s" style="width:64px"> '
+            '%s <input name="score2" type="number" value="%s" style="width:64px"> '
+            '<button name="action" value="apply">Save score</button>'
+            '<button name="action" value="void">Void</button>'
+            '</form></div>'
+        ) % (m['id'], e(m['p1']), e(m['p2']), e(m['status'] or ''), s1, s2, shot, m['id'], e(m['p1']), s1, e(m['p2']), s2)
+    page = ["<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width'><style>body{background:#0f172a;color:#e2e8f0;font-family:sans-serif;padding:16px}a{color:#93c5fd}input,button,select{padding:8px;margin:4px;background:#0b1220;color:#fff;border:1px solid #334155;border-radius:8px}button{background:#3b82f6;border:none} .box{background:#1e293b;padding:12px;border-radius:12px;margin:12px 0}p{color:#cbd5e1}</style></head><body>"]
+    page.append('<h2>Admin — %s</h2><p>%s</p><a href="/admin/logout">Logout</a> · <a href="/rankings">Last phase</a>' % (e(phase), e(end_label)))
+    page.append('<div class="box"><h3>Find a player or match</h3><form method="get"><input name="q" value="%s" placeholder="Name or match number"><button>Search</button></form></div>' % e(q))
+    page.append('<div class="box"><h3>Phase</h3>')
+    page.append('<p>Nigeria time. When this hits zero, Find Match stops. Saved end: %s</p>' % e(end_value or 'not set'))
+    page.append('<form method="post" action="/admin/set_end"><input name="phase_end" type="datetime-local" required><button>Save end time</button></form>')
+    page.append('<form method="post" action="/admin/rename"><input name="phase_name" placeholder="Rename this phase" required><button>Rename only</button></form>')
+    page.append('<p>Starting a new phase saves this table, then everyone goes back to 1200.</p>')
+    page.append('<form method="post" action="/admin/reset_phase"><input name="phase_name" placeholder="New phase name" required><input name="phase_end" type="datetime-local" required><button>Save ranking and start new phase</button></form></div>')
+    page.append('<h3>Disputes</h3>')
+    if not disputes:
+        page.append('<p>No disputes in this list. Search the match number if it is older.</p>')
+    for m in disputes:
+        page.append(score_form(m))
+    page.append('<h3>Matches</h3><p>First name is the left score. Change it if the screenshot says something else. Saving updates the ratings.</p>')
+    if not matches:
+        page.append('<p>No matches yet.</p>')
     for m in matches:
-        html += f"<tr><td>{m['id']}</td><td>{m['status']}</td><td>{m['score1'] or '-'} - {m['score2'] or '-'}</td></tr>"
-    html += "</table></body></html>"
-    return html
+        if m['status'] == 'disputed':
+            continue
+        page.append(score_form(m))
+    page.append('<h3>Player records</h3><p>This overwrites rating and W-D-L directly. Use it when a result was false and the match edit is not enough.</p>')
+    for i, u in enumerate(users, 1):
+        page.append('<form class="box" method="post" action="/admin/set_player"><input type="hidden" name="username" value="%s"><b>%s. %s</b><br>Rating <input name="rating" type="number" value="%s" style="width:80px"> W <input name="wins" type="number" value="%s" style="width:60px"> D <input name="draws" type="number" value="%s" style="width:60px"> L <input name="losses" type="number" value="%s" style="width:60px"><button>Save record</button></form>' % (
+            e(u['username']), i, e(u['username']), u['rating'], u['wins'], u['draws'], u['losses']))
+    page.append('</body></html>')
+    return ''.join(page)
+
+@app.route('/admin/resolve', methods=['POST'])
+@admin_required
+def admin_resolve():
+    match_id = int(request.form.get('match_id') or 0)
+    action = request.form.get('action') or 'apply'
+    conn = get_db()
+    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    if not match:
+        conn.close()
+        return 'Match not found', 404
+    if match['applied']:
+        conn.execute('UPDATE users SET rating = MAX(1, rating - ?) WHERE id = ?', (match['p1_delta'] or 0, match['player1_id']))
+        conn.execute('UPDATE users SET rating = MAX(1, rating - ?) WHERE id = ?', (match['p2_delta'] or 0, match['player2_id']))
+        s1, s2 = match['score1'] or 0, match['score2'] or 0
+        if s1 > s2:
+            conn.execute('UPDATE users SET wins = MAX(0, wins - 1) WHERE id = ?', (match['player1_id'],))
+            conn.execute('UPDATE users SET losses = MAX(0, losses - 1) WHERE id = ?', (match['player2_id'],))
+        elif s2 > s1:
+            conn.execute('UPDATE users SET losses = MAX(0, losses - 1) WHERE id = ?', (match['player1_id'],))
+            conn.execute('UPDATE users SET wins = MAX(0, wins - 1) WHERE id = ?', (match['player2_id'],))
+        else:
+            conn.execute('UPDATE users SET draws = MAX(0, draws - 1) WHERE id IN (?, ?)', (match['player1_id'], match['player2_id']))
+        conn.execute('UPDATE matches SET applied = 0 WHERE id = ?', (match_id,))
+    if action == 'void':
+        conn.execute("UPDATE matches SET status = 'void', applied = 0, p1_delta = 0, p2_delta = 0 WHERE id = ?", (match_id,))
+        notify(conn, match['player1_id'], 'Admin voided match #%s. No points.' % match_id)
+        notify(conn, match['player2_id'], 'Admin voided match #%s. No points.' % match_id)
+    else:
+        s1 = int(request.form.get('score1') or 0)
+        s2 = int(request.form.get('score2') or 0)
+        conn.execute('UPDATE matches SET score1 = ?, score2 = ?, status = ?, applied = 0 WHERE id = ?', (s1, s2, 'reported', match_id))
+        fresh = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+        apply_scores(conn, fresh)
+    conn.commit()
+    conn.close()
+    return redirect(url_for('admin_dashboard'))
+
+@app.route('/admin/set_end', methods=['POST'])
+@admin_required
+def admin_set_end():
+    raw = (request.form.get('phase_end') or '').strip()
+    try:
+        datetime.fromisoformat(raw)
+    except ValueError:
+        return 'Pick a valid end time', 400
+    conn = get_db()
+    conn.execute("INSERT INTO settings (key, value) VALUES ('phase_end', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (raw,))
+    conn.commit()
+    conn.close()
+    return redirect(url_for('admin_dashboard'))
+
+@app.route('/admin/rename', methods=['POST'])
+@admin_required
+def admin_rename():
+    name = (request.form.get('phase_name') or '').strip()
+    if not name:
+        return 'Type a phase name', 400
+    conn = get_db()
+    conn.execute("INSERT INTO settings (key, value) VALUES ('phase', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (name,))
+    conn.commit()
+    conn.close()
+    return redirect(url_for('admin_dashboard'))
+
+@app.route('/admin/set_player', methods=['POST'])
+@admin_required
+def admin_set_player():
+    username = (request.form.get('username') or '').strip()
+    conn = get_db()
+    user = conn.execute('SELECT id FROM users WHERE username = ?', (username,)).fetchone()
+    if not user:
+        conn.close()
+        return 'Player not found', 404
+    rating = max(1, int(request.form.get('rating') or 1200))
+    wins = max(0, int(request.form.get('wins') or 0))
+    draws = max(0, int(request.form.get('draws') or 0))
+    losses = max(0, int(request.form.get('losses') or 0))
+    conn.execute('UPDATE users SET rating = ?, wins = ?, draws = ?, losses = ? WHERE id = ?',
+                 (rating, wins, draws, losses, user['id']))
+    refresh_badges(conn, user['id'])
+    notify(conn, user['id'], 'Admin updated your record.')
+    conn.commit()
+    conn.close()
+    return redirect(url_for('admin_dashboard'))
 
 @app.route('/admin/reset_phase', methods=['POST'])
 @admin_required
 def reset_phase():
-    global CURRENT_PHASE
-    name = request.form.get('phase_name', 'New Phase')
-    CURRENT_PHASE = name
+    name = (request.form.get('phase_name') or 'New Phase').strip()
+    end_raw = (request.form.get('phase_end') or '').strip()
+    try:
+        datetime.fromisoformat(end_raw)
+    except ValueError:
+        return 'Pick when the new phase ends', 400
     conn = get_db()
-    conn.execute('UPDATE users SET rating = 1200, wins = 0, draws = 0, losses = 0, win_streak = 0')
-    conn.execute("UPDATE matches SET status = 'archived' WHERE status != 'completed'")
+    phase = get_phase(conn)
+    snapshot_phase(conn, phase)
+    players = conn.execute('SELECT id, rating FROM users ORDER BY rating DESC, wins DESC, id ASC').fetchall()
+    for i, p in enumerate(players, 1):
+        award(conn, p['id'], 'finish_%s_%s' % (phase, i), '%s finish #%s' % (phase, i))
+        if i == 1:
+            award(conn, p['id'], 'champ_%s' % phase, '%s champion' % phase)
+        elif i == 2:
+            award(conn, p['id'], 'second_%s' % phase, '%s runner-up' % phase)
+        elif i == 3:
+            award(conn, p['id'], 'third_%s' % phase, '%s third' % phase)
+        elif i <= 10:
+            award(conn, p['id'], 'top10_%s' % phase, '%s top 10' % phase)
+        elif i <= 50:
+            award(conn, p['id'], 'top50_%s' % phase, '%s top 50' % phase)
+        elif i <= 100:
+            award(conn, p['id'], 'top100_%s' % phase, '%s top 100' % phase)
+    conn.execute('UPDATE users SET rating = 1200, wins = 0, draws = 0, losses = 0, win_streak = 0, clean_sheets = 0, peak_division = 3')
+    conn.execute("UPDATE matches SET status = 'archived' WHERE status IN ('pending', 'active', 'reported', 'disputed')")
+    conn.execute("INSERT INTO settings (key, value) VALUES ('phase', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (name,))
+    conn.execute("INSERT INTO settings (key, value) VALUES ('phase_end', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (end_raw,))
     conn.commit()
     conn.close()
     return redirect(url_for('admin_dashboard'))

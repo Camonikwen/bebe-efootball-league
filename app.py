@@ -1,8 +1,7 @@
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
-import sqlite3, os, hashlib, secrets
+import sqlite3, os, hashlib, secrets, random
 from datetime import datetime, timedelta
 from functools import wraps
-import random
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("BEBE_SECRET", secrets.token_hex(32))
@@ -13,7 +12,6 @@ os.makedirs('data', exist_ok=True)
 DB_PATH = 'data/league.db'
 ADMIN_PIN = os.environ.get("BEBE_ADMIN_PIN", "246810")
 
-LEAGUE_OPEN = True
 OPEN_HOUR = 0
 CLOSE_HOUR = 24
 
@@ -73,6 +71,16 @@ def is_league_open():
     if OPEN_HOUR <= CLOSE_HOUR:
         return OPEN_HOUR <= hour < CLOSE_HOUR
     return hour >= OPEN_HOUR or hour < CLOSE_HOUR
+
+def update_ratings(winner_id, loser_id, is_draw=False):
+    conn = get_db()
+    if is_draw:
+        conn.execute('UPDATE users SET draws = draws + 1 WHERE id IN (?, ?)', (winner_id, loser_id))
+    else:
+        conn.execute('UPDATE users SET rating = rating + 25, wins = wins + 1, win_streak = win_streak + 1 WHERE id = ?', (winner_id,))
+        conn.execute('UPDATE users SET rating = MAX(800, rating - 15), losses = losses + 1, win_streak = 0 WHERE id = ?', (loser_id,))
+    conn.commit()
+    conn.close()
 
 @app.route('/')
 def index():
@@ -136,9 +144,133 @@ def api_me():
     conn = get_db()
     user = conn.execute('SELECT * FROM users WHERE id = ?', (session['user_id'],)).fetchone()
     conn.close()
-    return jsonify({'username': user['username'], 'rating': user['rating'], 'division': get_division(user['rating']),
-                    'wins': user['wins'], 'draws': user['draws'], 'losses': user['losses'],
-                    'win_streak': user['win_streak'], 'social_x': user['social_x'] or '', 'social_discord': user['social_discord'] or ''})
+    return jsonify({
+        'username': user['username'], 'rating': user['rating'], 'division': get_division(user['rating']),
+        'wins': user['wins'], 'draws': user['draws'], 'losses': user['losses'],
+        'win_streak': user['win_streak'], 'social_x': user['social_x'] or '', 'social_discord': user['social_discord'] or ''
+    })
+
+@app.route('/api/profile', methods=['POST'])
+@login_required
+def update_profile():
+    data = request.json
+    conn = get_db()
+    conn.execute('UPDATE users SET social_x = ?, social_discord = ? WHERE id = ?',
+                 (data.get('social_x', ''), data.get('social_discord', ''), session['user_id']))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+@app.route('/api/queue', methods=['POST', 'DELETE'])
+@login_required
+def queue():
+    conn = get_db()
+    if request.method == 'POST':
+        conn.execute('INSERT OR IGNORE INTO queue (user_id) VALUES (?)', (session['user_id'],))
+        conn.commit()
+        # Try to match
+        waiting = conn.execute('SELECT user_id FROM queue WHERE user_id != ? ORDER BY joined_at LIMIT 1', (session['user_id'],)).fetchone()
+        if waiting:
+            opponent_id = waiting['user_id']
+            conn.execute('DELETE FROM queue WHERE user_id IN (?, ?)', (session['user_id'], opponent_id))
+            deadline = (datetime.now() + timedelta(minutes=20)).isoformat()
+            conn.execute('INSERT INTO matches (player1_id, player2_id, match_deadline) VALUES (?, ?, ?)',
+                         (session['user_id'], opponent_id, deadline))
+            conn.commit()
+            match = conn.execute('SELECT last_insert_rowid() as id').fetchone()
+            # Notify via system message later if needed
+        conn.close()
+        return jsonify({'success': True})
+    else:  # DELETE
+        conn.execute('DELETE FROM queue WHERE user_id = ?', (session['user_id'],))
+        conn.commit()
+        conn.close()
+        return jsonify({'success': True})
+
+@app.route('/api/queue/status')
+@login_required
+def queue_status():
+    conn = get_db()
+    in_queue = conn.execute('SELECT 1 FROM queue WHERE user_id = ?', (session['user_id'],)).fetchone() is not None
+    match = conn.execute('''SELECT m.*, 
+        u1.username as p1_name, u2.username as p2_name
+        FROM matches m
+        JOIN users u1 ON m.player1_id = u1.id
+        JOIN users u2 ON m.player2_id = u2.id
+        WHERE (m.player1_id = ? OR m.player2_id = ?) AND m.status IN ('pending', 'active', 'proceeding')
+        ORDER BY m.id DESC LIMIT 1''', (session['user_id'], session['user_id'])).fetchone()
+    conn.close()
+    if match:
+        is_p1 = match['player1_id'] == session['user_id']
+        return jsonify({
+            'match': {
+                'id': match['id'],
+                'status': match['status'],
+                'opponent': match['p2_name'] if is_p1 else match['p1_name'],
+                'code_sender': is_p1
+            },
+            'in_queue': False
+        })
+    return jsonify({'in_queue': in_queue, 'match': None})
+
+@app.route('/api/match/<int:match_id>/proceed', methods=['POST'])
+@login_required
+def proceed_match(match_id):
+    conn = get_db()
+    conn.execute("UPDATE matches SET status = 'active' WHERE id = ? AND status = 'pending'", (match_id,))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+@app.route('/api/match/<int:match_id>/result', methods=['POST'])
+@login_required
+def submit_result(match_id):
+    data = request.json
+    score1 = int(data.get('score1', 0))
+    score2 = int(data.get('score2', 0))
+    conn = get_db()
+    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    if not match or match['status'] not in ('active', 'pending'):
+        conn.close()
+        return jsonify({'error': 'Invalid match'}), 400
+    conn.execute('UPDATE matches SET score1 = ?, score2 = ?, status = ? WHERE id = ?',
+                 (score1, score2, 'completed', match_id))
+    # Simple rating update
+    if score1 > score2:
+        update_ratings(match['player1_id'], match['player2_id'])
+    elif score2 > score1:
+        update_ratings(match['player2_id'], match['player1_id'])
+    else:
+        update_ratings(match['player1_id'], match['player2_id'], is_draw=True)
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+@app.route('/api/match/<int:match_id>/messages', methods=['GET', 'POST'])
+@login_required
+def match_messages(match_id):
+    conn = get_db()
+    if request.method == 'POST':
+        data = request.json
+        conn.execute('INSERT INTO chat_messages (match_id, user_id, message) VALUES (?, ?, ?)',
+                     (match_id, session['user_id'], data.get('message', '')))
+        conn.commit()
+        conn.close()
+        return jsonify({'success': True})
+    messages = conn.execute('''SELECT cm.*, u.username FROM chat_messages cm
+        JOIN users u ON cm.user_id = u.id WHERE cm.match_id = ? ORDER BY cm.id''', (match_id,)).fetchall()
+    conn.close()
+    return jsonify([{'username': m['username'], 'message': m['message'], 'is_system': m['is_system']} for m in messages])
+
+@app.route('/api/tips')
+def tips():
+    tips_list = [
+        "Form is set to Accelerate for both teams.",
+        "No Smart Assist. Screenshot your gameplay.",
+        "Match is 6 minutes. You have 20 minutes total to finish.",
+        "If opponent disconnects, screenshot and submit the result."
+    ]
+    return jsonify({'tip': random.choice(tips_list)})
 
 @app.route('/api/league/countdown')
 def league_countdown():
@@ -154,22 +286,23 @@ def league_countdown():
         remaining = int((open_time - now).total_seconds())
         return jsonify({'status': 'closed', 'remaining': remaining, 'label': 'Opens in'})
 
+@app.route('/api/leaderboard')
+def leaderboard():
+    conn = get_db()
+    players = conn.execute('SELECT username, rating FROM users ORDER BY rating DESC LIMIT 100').fetchall()
+    conn.close()
+    return jsonify([{'rank': i+1, 'username': p['username'], 'rating': p['rating'], 'division': get_division(p['rating'])} for i, p in enumerate(players)])
+
 @app.route('/api/match/<int:match_id>/dispute', methods=['POST'])
 @login_required
 def raise_dispute(match_id):
     conn = get_db()
-    conn.execute('UPDATE matches SET status = ? WHERE id = ?', ('disputed', match_id))
+    conn.execute("UPDATE matches SET status = 'disputed' WHERE id = ?", (match_id,))
     conn.commit()
     conn.close()
     return jsonify({'success': True})
 
-@app.route('/api/leaderboard')
-def leaderboard():
-    conn = get_db()
-    players = conn.execute('SELECT username, rating, wins, draws, losses FROM users ORDER BY rating DESC LIMIT 100').fetchall()
-    conn.close()
-    return jsonify([{'rank': i+1, 'username': p['username'], 'rating': p['rating'], 'division': get_division(p['rating'])} for i, p in enumerate(players)])
-
+# Admin routes (same as before)
 @app.route('/admin/login', methods=['GET', 'POST'])
 def admin_login():
     if request.method == 'POST':
@@ -190,10 +323,6 @@ def admin_dashboard():
     conn.close()
     html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width'><style>body{background:#0f172a;color:#e2e8f0;font-family:sans-serif;padding:16px}table{width:100%;border-collapse:collapse;margin:12px 0}th,td{border:1px solid #334155;padding:8px}th{background:#1e293b}a{color:#3b82f6}</style></head><body>"
     html += "<h2>Admin</h2><a href='/admin/logout'>Logout</a>"
-    html += "<h3>League Times</h3><form method='post' action='/admin/settings'>"
-    html += "Open Hour: <input type='number' name='open_hour' value='0' min='0' max='23' style='width:60px;'><br>"
-    html += "Close Hour: <input type='number' name='close_hour' value='24' min='0' max='24' style='width:60px;'><br>"
-    html += "<button type='submit'>Save</button></form>"
     html += "<h3>Players</h3><table><tr><th>User</th><th>Rating</th><th>W</th><th>D</th><th>L</th></tr>"
     for u in users:
         html += f"<tr><td>{u['username']}</td><td>{u['rating']}</td><td>{u['wins']}</td><td>{u['draws']}</td><td>{u['losses']}</td></tr>"
@@ -203,14 +332,6 @@ def admin_dashboard():
     html += "</table></body></html>"
     return html
 
-@app.route('/admin/settings', methods=['POST'])
-@admin_required
-def admin_settings():
-    global OPEN_HOUR, CLOSE_HOUR
-    OPEN_HOUR = int(request.form.get('open_hour', 0))
-    CLOSE_HOUR = int(request.form.get('close_hour', 24))
-    return redirect(url_for('admin_dashboard'))
-
 @app.route('/admin/logout')
 def admin_logout():
     session.pop('is_admin', None)
@@ -219,16 +340,3 @@ def admin_logout():
 if __name__ == '__main__':
     init_db()
     app.run(host='0.0.0.0', port=5050, debug=False)
-
-
-def check_match_timeouts():
-    conn = get_db()
-    now = datetime.now().isoformat()
-    conn.execute("UPDATE matches SET status = 'null' WHERE status IN ('active','pending') AND match_deadline IS NOT NULL AND match_deadline < ?", (now,))
-    conn.commit()
-    conn.close()
-
-@app.before_request
-def before_any_request():
-    if random.random() < 0.2:
-        check_match_timeouts()

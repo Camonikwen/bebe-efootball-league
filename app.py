@@ -186,19 +186,15 @@ def admin_login():
 def admin_dashboard():
     conn = get_db()
     users = conn.execute('SELECT username, rating, wins, draws, losses FROM users ORDER BY rating DESC').fetchall()
-    matches = conn.execute('SELECT id, status, score1, score2, created_at FROM matches ORDER BY created_at DESC LIMIT 20').fetchall()
+    matches = conn.execute('SELECT id, status, score1, score2 FROM matches ORDER BY id DESC LIMIT 15').fetchall()
     conn.close()
-    html = """<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width'><style>
-    body{background:#0f172a;color:#e2e8f0;font-family:sans-serif;padding:16px} table{width:100%;border-collapse:collapse;margin:12px 0}
-    th,td{border:1px solid #334155;padding:8px} th{background:#1e293b} a{color:#3b82f6}
-    </style></head><body><h2>Admin</h2><a href='/admin/logout'>Logout</a>
-    <h3>League Times</h3>
-    <form method='post' action='/admin/settings'>
-        Open Hour: <input type='number' name='open_hour' value='%d' min='0' max='23' style='width:60px;'><br>
-        Close Hour: <input type='number' name='close_hour' value='%d' min='0' max='24' style='width:60px;'><br>
-        <button type='submit'>Save</button>
-    </form>
-    <h3>Players</h3><table><tr><th>User</th><th>Rating</th><th>W</th><th>D</th><th>L</th></tr>""" % (OPEN_HOUR, CLOSE_HOUR)
+    html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width'><style>body{background:#0f172a;color:#e2e8f0;font-family:sans-serif;padding:16px}table{width:100%;border-collapse:collapse;margin:12px 0}th,td{border:1px solid #334155;padding:8px}th{background:#1e293b}a{color:#3b82f6}</style></head><body>"
+    html += "<h2>Admin</h2><a href='/admin/logout'>Logout</a>"
+    html += "<h3>League Times</h3><form method='post' action='/admin/settings'>"
+    html += "Open Hour: <input type='number' name='open_hour' value='0' min='0' max='23' style='width:60px;'><br>"
+    html += "Close Hour: <input type='number' name='close_hour' value='24' min='0' max='24' style='width:60px;'><br>"
+    html += "<button type='submit'>Save</button></form>"
+    html += "<h3>Players</h3><table><tr><th>User</th><th>Rating</th><th>W</th><th>D</th><th>L</th></tr>"
     for u in users:
         html += f"<tr><td>{u['username']}</td><td>{u['rating']}</td><td>{u['wins']}</td><td>{u['draws']}</td><td>{u['losses']}</td></tr>"
     html += "</table><h3>Matches</h3><table><tr><th>ID</th><th>Status</th><th>Score</th></tr>"

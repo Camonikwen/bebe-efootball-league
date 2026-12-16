@@ -15,6 +15,12 @@
         </header>
         <main class="main">
             <div class="player-card" id="playerCard"></div>
+            <div class="profile-edit" style="margin:16px 0;padding:16px;background:#1e293b;border-radius:8px;">
+                <h4 style="margin:0 0 10px;">Profile</h4>
+                <input type="text" id="socialX" placeholder="X / Twitter handle" style="width:100%;padding:8px;margin:4px 0;background:#0f172a;color:#fff;border:1px solid #334155;border-radius:4px;">
+                <input type="text" id="socialDiscord" placeholder="Discord" style="width:100%;padding:8px;margin:4px 0;background:#0f172a;color:#fff;border:1px solid #334155;border-radius:4px;">
+                <button id="saveProfileBtn" class="btn btn-primary" style="margin-top:8px;">Save Profile</button>
+            </div>
             <div class="actions">
                 <button id="queueBtn" class="btn btn-primary btn-large">Find Match</button>
                 <button id="leaveBtn" class="btn btn-secondary btn-large" style="display:none">Leave Queue</button>
@@ -37,6 +43,10 @@
                         <div class="match-timer" id="matchTimer">20:00</div>
                     </div>
                     <div id="codeNotice" class="code-notice"></div>
+                    <div style="background:#1e293b;padding:12px;border-radius:8px;margin:12px 0;font-size:14px;color:#94a3b8;">
+                        <strong>Match Rules:</strong> 6-minute match · Form: Accelerate · No Smart Assist · No Extra Time · No Penalties<br>
+                        You have 20 minutes to finish the match.
+                    </div>
                     <div class="chat-messages" id="chatMessages"></div>
                     <div class="chat-input">
                         <input type="text" id="chatInput" placeholder="Type message...">

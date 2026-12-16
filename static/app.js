@@ -75,11 +75,6 @@ async function loadUser() {
     document.getElementById('socialX').value = user.social_x || '';
     document.getElementById('socialTiktok').value = user.social_tiktok || '';
     document.getElementById('socialWhatsapp').value = user.social_whatsapp || '';
-    var waDigits = String(user.social_whatsapp || '').replace(/\D/g, '');
-    meHasSocial = (user.social_x || '').length >= 2 || (user.social_tiktok || '').length >= 2 || waDigits.length >= 8;
-    if (!meHasSocial) {
-        card.appendChild(el('div', 'warn', 'Add an X name, TikTok name, or WhatsApp number in the profile box, then press Find Match.'));
-    }
     var preview = document.getElementById('squadPreview');
     if (user.squad) {
         preview.src = user.squad;
@@ -391,19 +386,8 @@ async function saveSocial(silent) {
 document.getElementById('queueBtn').onclick = async function () {
     unlockAudio();
     var typed = currentSocial();
-    var hasTyped = typed.social_x || typed.social_tiktok || typed.social_whatsapp;
-    if (hasTyped) {
-        var saved = await saveSocial(true);
-        if (!saved || saved.error || !saved.success) {
-            alert((saved && saved.error) || 'X or TikTok needs 2 letters. WhatsApp needs 8 digits.');
-            document.getElementById('socialX').scrollIntoView({ behavior: 'smooth', block: 'center' });
-            return;
-        }
-    }
-    if (!meHasSocial && !socialLooksValid(typed)) {
-        alert('Add an X name, TikTok name, or WhatsApp number first.');
-        document.getElementById('socialX').scrollIntoView({ behavior: 'smooth', block: 'center' });
-        return;
+    if ((typed.social_x || typed.social_tiktok || typed.social_whatsapp) && socialLooksValid(typed)) {
+        await saveSocial(true);
     }
     var res = await fetch('/api/queue', { method: 'POST' });
     if (!res.ok) {

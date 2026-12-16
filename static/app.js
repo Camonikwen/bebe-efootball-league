@@ -228,3 +228,29 @@ function playSound(type) {
     console.log('Sound:', type);
     // Example: new Audio('/static/sounds/' + type + '.mp3').play().catch(()=>{});
 }
+
+
+async function updateCountdown() {
+    const res = await fetch('/api/league/countdown');
+    const data = await res.json();
+    const el = document.getElementById('countdown');
+    if (!el) return;
+    const mins = Math.floor(data.remaining / 60);
+    const secs = data.remaining % 60;
+    el.textContent = data.label + ' ' + mins + 'm ' + secs + 's';
+    if (data.status === 'closed') {
+        document.getElementById('leagueClosed').style.display = 'block';
+        document.getElementById('queueBtn').style.display = 'none';
+    }
+}
+setInterval(updateCountdown, 1000);
+updateCountdown();
+
+
+document.getElementById('disputeBtn')?.addEventListener('click', async () => {
+    if (!currentMatch) return;
+    if (confirm('Dispute this match?')) {
+        await fetch(`/api/match/${currentMatch.id}/dispute`, { method: 'POST' });
+        alert('Dispute raised. Admin will review.');
+    }
+});

@@ -43,9 +43,11 @@
         #modal .card { margin-top: 20px; }
         a.link { color: #93c5fd; }
         .tip { text-align: center; color: #cbd5e1; min-height: 40px; }
+        #toast { position: fixed; left: 12px; right: 12px; bottom: 16px; background: #1e293b; color: #fff; border-radius: 12px; padding: 12px 14px; z-index: 80; }
     </style>
 </head>
 <body>
+    <div id="toast" class="hidden"></div>
     <div class="header">
         <div id="userInfo">Loading...</div>
         <div>
@@ -55,33 +57,6 @@
         </div>
     </div>
     <div id="countdown"></div>
-
-    <div class="card" id="playerCard"></div>
-
-    <div class="card">
-        <h3>Match rules</h3>
-        <ul class="rules">
-            <li>6 minute match. No extra time. No penalties.</li>
-            <li>Form is Excellent for both teams.</li>
-            <li>No Smart Assist. Screenshot the gameplay.</li>
-            <li>You have 20 minutes after you both press Proceed.</li>
-            <li>The higher-rated player sends the Friend Match code.</li>
-        </ul>
-        <div class="warn">This is an official match. If someone disconnects because of network, the win goes to whoever eFootball gives it to, no matter the score.</div>
-    </div>
-
-    <div class="card">
-        <h3>Your profile</h3>
-        <p class="sub">Optional. Add X, TikTok, or WhatsApp if you want other players to reach you.</p>
-        <input id="socialX" placeholder="X handle">
-        <input id="socialTiktok" placeholder="TikTok handle">
-        <input id="socialWhatsapp" placeholder="WhatsApp number">
-        <button id="saveProfileBtn" class="secondary">Save socials</button>
-        <p style="margin-top:12px;">Squad screenshot</p>
-        <input id="squadFile" type="file" accept="image/*">
-        <button id="saveSquadBtn" class="secondary">Upload squad</button>
-        <img id="squadPreview" class="squad hidden" alt="Your squad">
-    </div>
 
     <button id="queueBtn">Find Match</button>
     <button id="leaveBtn" class="secondary hidden">Leave Queue</button>
@@ -94,14 +69,14 @@
         <div id="proceedPanel">
             <h3>Opponent found</h3>
             <div id="beforeProceed">
-                <p id="proceedNote">Their name and rating stay hidden until you press Proceed.</p>
+                <p id="proceedNote">Their name and rating stay hidden until you press Proceed. You have 45 seconds.</p>
                 <button id="proceedBtn">Proceed</button>
             </div>
             <div id="afterProceed" class="hidden">
                 <div id="peekBox"></div>
                 <p style="margin-top:8px;color:#94a3b8;">Waiting for the other player to press Proceed.</p>
             </div>
-            <p style="margin-top:8px;"><span id="proceedTimeLabel">Time left</span>: <b id="proceedTimer">15</b>s</p>
+            <p style="margin-top:8px;"><span id="proceedTimeLabel">Time left to press Proceed</span>: <b id="proceedTimer">45</b>s</p>
             <button id="cancelBtn" class="secondary">Cancel</button>
         </div>
 
@@ -132,6 +107,34 @@
 
             <button id="forfeitBtn" class="secondary">Give opponent the win</button>
         </div>
+    </div>
+
+
+    <div class="card" id="playerCard"></div>
+
+    <div class="card">
+        <h3>Match rules</h3>
+        <ul class="rules">
+            <li>6 minute match. No extra time. No penalties.</li>
+            <li>Form is Excellent for both teams.</li>
+            <li>No Smart Assist. Screenshot the gameplay.</li>
+            <li>You have 20 minutes after you both press Proceed.</li>
+            <li>The higher-rated player sends the Friend Match code.</li>
+        </ul>
+        <div class="warn">This is an official match. If someone disconnects because of network, the win goes to whoever eFootball gives it to, no matter the score.</div>
+    </div>
+
+    <div class="card">
+        <h3>Your profile</h3>
+        <p class="sub">Optional. Add X, TikTok, or WhatsApp if you want other players to reach you.</p>
+        <input id="socialX" placeholder="X handle">
+        <input id="socialTiktok" placeholder="TikTok handle">
+        <input id="socialWhatsapp" placeholder="WhatsApp number">
+        <button id="saveProfileBtn" class="secondary">Save socials</button>
+        <p style="margin-top:12px;">Squad screenshot</p>
+        <input id="squadFile" type="file" accept="image/*">
+        <button id="saveSquadBtn" class="secondary">Upload squad</button>
+        <img id="squadPreview" class="squad hidden" alt="Your squad">
     </div>
 
     <div class="card">

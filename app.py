@@ -628,15 +628,11 @@ def queue():
     if not is_league_open(conn):
         conn.close()
         return jsonify({'error': 'Phase ended. Matchmaking is closed.'}), 400
-    me = conn.execute('SELECT rating, social_x, social_tiktok, social_whatsapp FROM users WHERE id = ?', (uid,)).fetchone()
-    if not has_social(me):
-        conn.close()
-        return jsonify({'error': 'Add at least one social and save it before you find a match. X, TikTok, or WhatsApp.'}), 400
+    me = conn.execute('SELECT rating FROM users WHERE id = ?', (uid,)).fetchone()
     conn.execute("DELETE FROM queue WHERE joined_at < datetime('now', '-5 minutes')")
     conn.execute('INSERT OR REPLACE INTO queue (user_id, joined_at) VALUES (?, CURRENT_TIMESTAMP)', (uid,))
-    candidates = conn.execute('''SELECT q.user_id, u.rating, u.social_x, u.social_tiktok, u.social_whatsapp FROM queue q
+    candidates = conn.execute('''SELECT q.user_id, u.rating FROM queue q
         JOIN users u ON u.id = q.user_id WHERE q.user_id != ?''', (uid,)).fetchall()
-    candidates = [row for row in candidates if has_social(row)]
     conn.commit()
     if candidates:
         opp = min(candidates, key=lambda r: (abs(r['rating'] - me['rating']), r['user_id']))

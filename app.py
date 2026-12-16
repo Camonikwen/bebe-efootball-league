@@ -21,6 +21,9 @@ def load_secret():
 
 app.secret_key = load_secret()
 app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_HTTPONLY'] = True
 DB_PATH = 'data/league.db'
 UPLOAD_DIR = 'data/uploads'
 ADMIN_PIN = os.environ.get('BEBE_ADMIN_PIN', '246810')
@@ -99,6 +102,7 @@ def init_db():
     add_col(conn, 'matches', 'player1_seen', 'INTEGER DEFAULT 0')
     add_col(conn, 'matches', 'player2_seen', 'INTEGER DEFAULT 0')
     add_col(conn, 'matches', 'clock_started', 'INTEGER DEFAULT 0')
+    add_col(conn, 'chat_messages', 'is_system', 'INTEGER DEFAULT 0')
     conn.execute('''CREATE TABLE IF NOT EXISTS pair_skips (
         user_id INTEGER, skip_id INTEGER, until_at TEXT,
         PRIMARY KEY (user_id, skip_id))''')
@@ -289,11 +293,11 @@ def sweep(conn):
             notify(conn, m['player2_id'], 'No proceed. You are back in the lobby. No points lost.')
             continue
         try:
-            due = datetime.fromisoformat(deadline)
+            due = datetime.fromisoformat(str(deadline).replace('Z', '').replace(' ', 'T'))
+            if due.tzinfo is not None:
+                due = due.replace(tzinfo=None)
         except ValueError:
             conn.execute("UPDATE matches SET status = 'cancelled' WHERE id = ? AND status = 'pending'", (m['id'],))
-            continue
-        if now < due:
             continue
         ready1 = m['player1_ready'] or 0
         ready2 = m['player2_ready'] or 0
@@ -305,6 +309,8 @@ def sweep(conn):
             if changed:
                 conn.execute('INSERT INTO chat_messages (match_id, user_id, message, is_system) VALUES (?, ?, ?, 1)',
                              (m['id'], m['player1_id'], 'Both players proceeded. You have 20 minutes. The higher-rated player sends the Friend Match code.'))
+            continue
+        if now < due:
             continue
         conn.execute("UPDATE matches SET status = 'cancelled' WHERE id = ? AND status = 'pending'", (m['id'],))
         notify(conn, m['player1_id'], 'No proceed. You are back in the lobby. No points lost.')
@@ -402,10 +408,12 @@ def seconds_until(stamp):
     if not stamp:
         return 0
     try:
-        due = datetime.fromisoformat(stamp)
-    except ValueError:
+        due = datetime.fromisoformat(str(stamp).replace('Z', '').replace(' ', 'T'))
+        if due.tzinfo is not None:
+            due = due.replace(tzinfo=None)
+        return max(0, int((due - datetime.now()).total_seconds()))
+    except Exception:
         return 0
-    return max(0, int((due - datetime.now()).total_seconds()))
 
 def match_payload(conn, match, uid):
     is_p1 = match['player1_id'] == uid
@@ -523,6 +531,7 @@ def register():
                          (username, email, hash_password(password)))
             conn.commit()
             user = conn.execute('SELECT id FROM users WHERE username = ?', (username,)).fetchone()
+            session.permanent = True
             session['user_id'] = user['id']
             session['username'] = username
             return jsonify({'success': True})
@@ -543,6 +552,7 @@ def login():
                             (username, hash_password(password))).fetchone()
         conn.close()
         if user:
+            session.permanent = True
             session['user_id'] = user['id']
             session['username'] = user['username']
             return jsonify({'success': True})
@@ -635,8 +645,7 @@ def api_history():
     conn.close()
     return jsonify(rows)
 
-PROCEED_SECONDS = 15
-CONNECT_GRACE = 40
+PROCEED_SECONDS = 45
 
 def arm_proceed(conn, match_id, uid):
     match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
@@ -652,10 +661,6 @@ def arm_proceed(conn, match_id, uid):
         return
     if not match[col]:
         conn.execute('UPDATE matches SET %s = 1 WHERE id = ?' % col, (match_id,))
-    fresh = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
-    if fresh['player1_seen'] and fresh['player2_seen'] and not fresh['clock_started']:
-        deadline = (datetime.now() + timedelta(seconds=PROCEED_SECONDS)).isoformat(timespec='seconds')
-        conn.execute('UPDATE matches SET proceed_deadline = ?, clock_started = 1 WHERE id = ?', (deadline, match_id))
 
 def present_match(conn, uid):
     match = open_match_for(conn, uid)
@@ -697,8 +702,10 @@ def try_pair(conn, uid):
         return None
     opp = min(usable, key=lambda r: (-(r['priority'] or 0), abs(r['rating'] - me['rating']), r['user_id']))
     opp_id = opp['user_id']
+    if open_match_for(conn, uid) or open_match_for(conn, opp_id):
+        return None
     conn.execute('DELETE FROM queue WHERE user_id IN (?, ?)', (uid, opp_id))
-    proceed_deadline = (datetime.now() + timedelta(seconds=CONNECT_GRACE)).isoformat(timespec='seconds')
+    proceed_deadline = (datetime.now() + timedelta(seconds=45)).isoformat(timespec='seconds')
     conn.execute('''INSERT INTO matches
         (player1_id, player2_id, status, proceed_deadline, player1_ready, player2_ready)
         VALUES (?, ?, 'pending', ?, 0, 0)''', (uid, opp_id, proceed_deadline))
@@ -764,51 +771,95 @@ def queue():
 @login_required
 def queue_status():
     conn = get_db()
-    sweep(conn)
-    uid = session['user_id']
-    notices = pull_notices(conn, uid)
-    in_queue = conn.execute('SELECT 1 FROM queue WHERE user_id = ?', (uid,)).fetchone() is not None
-    match = open_match_for(conn, uid)
-    if match and match['status'] == 'pending':
-        arm_proceed(conn, match['id'], uid)
+    try:
+        sweep(conn)
+        uid = session['user_id']
+        notices = pull_notices(conn, uid)
+        in_queue = conn.execute('SELECT 1 FROM queue WHERE user_id = ?', (uid,)).fetchone() is not None
         match = open_match_for(conn, uid)
-    conn.commit()
-    payload = {'in_queue': in_queue, 'match': None, 'notices': notices}
-    if match:
-        payload['match'] = match_payload(conn, match, uid)
-        payload['in_queue'] = False
-    conn.close()
-    return jsonify(payload)
+        if match and match['status'] == 'pending':
+            arm_proceed(conn, match['id'], uid)
+            match = open_match_for(conn, uid)
+        conn.commit()
+        payload = {'in_queue': in_queue, 'match': None, 'notices': notices}
+        if match:
+            payload['match'] = match_payload(conn, match, uid)
+            payload['in_queue'] = False
+        conn.close()
+        return jsonify(payload)
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return jsonify({'in_queue': False, 'match': None, 'notices': []}), 500
 
 @app.route('/api/match/<int:match_id>/proceed', methods=['POST'])
 @login_required
 def proceed_match(match_id):
     conn = get_db()
-    sweep(conn)
+    conn.isolation_level = None
     uid = session['user_id']
-    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
-    if not match or match['status'] != 'pending':
-        conn.commit()
-        conn.close()
-        return jsonify({'error': 'Match is no longer waiting'}), 400
-    if uid == match['player1_id']:
-        conn.execute('UPDATE matches SET player1_ready = 1 WHERE id = ?', (match_id,))
-    elif uid == match['player2_id']:
-        conn.execute('UPDATE matches SET player2_ready = 1 WHERE id = ?', (match_id,))
-    else:
-        conn.close()
-        return jsonify({'error': 'Not your match'}), 403
-    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
-    if match['player1_ready'] and match['player2_ready']:
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+        if not match or uid not in (match['player1_id'], match['player2_id']):
+            conn.execute('ROLLBACK')
+            conn.close()
+            return jsonify({'error': 'Not your match'}), 403
+        if match['status'] != 'pending':
+            fresh = open_match_for(conn, uid)
+            payload = match_payload(conn, fresh, uid) if fresh else None
+            conn.execute('COMMIT')
+            conn.close()
+            if payload:
+                return jsonify({'success': True, 'match': payload})
+            return jsonify({'error': 'Match is no longer waiting'}), 400
         deadline = (datetime.now() + timedelta(minutes=20)).isoformat(timespec='seconds')
-        conn.execute("UPDATE matches SET status = 'active', match_deadline = ? WHERE id = ?", (deadline, match_id))
-        conn.execute('INSERT INTO chat_messages (match_id, user_id, message, is_system) VALUES (?, ?, ?, 1)',
-                     (match_id, match['player1_id'], 'Both players proceeded. You have 20 minutes. The higher-rated player sends the Friend Match code.'))
-    conn.commit()
-    match = open_match_for(conn, uid)
-    payload = match_payload(conn, match, uid) if match else None
-    conn.close()
-    return jsonify({'success': True, 'match': payload})
+        conn.execute('''UPDATE matches SET
+            player1_ready = CASE WHEN player1_id = ? THEN 1 ELSE player1_ready END,
+            player2_ready = CASE WHEN player2_id = ? THEN 1 ELSE player2_ready END,
+            status = CASE
+                WHEN (player1_id = ? AND player2_ready = 1) OR (player2_id = ? AND player1_ready = 1)
+                THEN 'active' ELSE status END,
+            match_deadline = CASE
+                WHEN (player1_id = ? AND player2_ready = 1) OR (player2_id = ? AND player1_ready = 1)
+                THEN ? ELSE match_deadline END
+            WHERE id = ? AND status = 'pending' ''',
+            (uid, uid, uid, uid, uid, uid, deadline, match_id))
+        match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+        opened = match['status'] == 'active'
+        if not opened and seconds_until(match['proceed_deadline']) <= 0:
+            extra = (datetime.now() + timedelta(seconds=20)).isoformat(timespec='seconds')
+            conn.execute("UPDATE matches SET proceed_deadline = ? WHERE id = ? AND status = 'pending'", (extra, match_id))
+        conn.execute('COMMIT')
+        if opened:
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                have = conn.execute('SELECT 1 FROM chat_messages WHERE match_id = ? AND is_system = 1', (match_id,)).fetchone()
+                if not have:
+                    conn.execute('INSERT INTO chat_messages (match_id, user_id, message, is_system) VALUES (?, ?, ?, 1)',
+                                 (match_id, match['player1_id'], 'Both players proceeded. You have 20 minutes. The higher-rated player sends the Friend Match code.'))
+                conn.execute('COMMIT')
+            except Exception:
+                try:
+                    conn.execute('ROLLBACK')
+                except Exception:
+                    pass
+        fresh = open_match_for(conn, uid)
+        payload = match_payload(conn, fresh, uid) if fresh else None
+        conn.close()
+        return jsonify({'success': True, 'match': payload})
+    except Exception:
+        try:
+            conn.execute('ROLLBACK')
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return jsonify({'error': 'Could not lock in. Press Proceed again.'}), 500
 
 @app.route('/api/match/<int:match_id>/cancel', methods=['POST'])
 @login_required
@@ -821,6 +872,12 @@ def cancel_pending(match_id):
         conn.close()
         return jsonify({'error': 'Not your match'}), 403
     if match['status'] != 'pending':
+        if match['status'] in ('active', 'reported', 'disputed'):
+            fresh = open_match_for(conn, uid)
+            payload = match_payload(conn, fresh, uid) if fresh else None
+            conn.commit()
+            conn.close()
+            return jsonify({'success': True, 'match': payload})
         if match['status'] == 'cancelled' and not open_match_for(conn, uid):
             requeue(conn, uid)
             try_pair(conn, uid)

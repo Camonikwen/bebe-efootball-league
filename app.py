@@ -1,5 +1,5 @@
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_from_directory
-import sqlite3, os, hashlib, secrets, random, html
+import sqlite3, os, hashlib, secrets, random, html, json
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from werkzeug.utils import secure_filename
@@ -55,6 +55,9 @@ def init_db():
     conn.execute('''CREATE TABLE IF NOT EXISTS chat_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT, match_id INTEGER, user_id INTEGER, message TEXT,
         is_system INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS community_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, message TEXT,
+        created_at TEXT)''')
     conn.execute('''CREATE TABLE IF NOT EXISTS badges (
         id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, code TEXT, label TEXT,
         awarded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, code))''')
@@ -72,6 +75,7 @@ def init_db():
         ('clean_sheets', 'INTEGER DEFAULT 0'),
         ('social_tiktok', 'TEXT'),
         ('social_whatsapp', 'TEXT'),
+        ('muted', 'INTEGER DEFAULT 0'),
     ):
         add_col(conn, 'users', col, decl)
     for col, decl in (
@@ -569,13 +573,13 @@ def update_profile():
         'social_whatsapp': data.get('social_whatsapp'),
     })
     if len(x) < 2 and len(tiktok) < 2 and len(digits) < 8:
-        return jsonify({'error': 'Add at least one: an X handle, a TikTok handle, or a WhatsApp number.'}), 400
+        return jsonify({'error': 'X or TikTok needs at least 2 letters. WhatsApp needs at least 8 digits.'}), 400
     conn = get_db()
     conn.execute('UPDATE users SET social_x = ?, social_tiktok = ?, social_whatsapp = ? WHERE id = ?',
                  (x, tiktok, whatsapp, session['user_id']))
     conn.commit()
     conn.close()
-    return jsonify({'success': True})
+    return jsonify({'success': True, 'social_x': x, 'social_tiktok': tiktok, 'social_whatsapp': whatsapp})
 
 @app.route('/api/squad', methods=['POST'])
 @login_required
@@ -848,6 +852,156 @@ def league_countdown():
         'phase': phase,
     })
 
+@app.route('/community')
+@login_required
+def community_page():
+    me = json.dumps(session.get('username') or '')
+    page = '''<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width"><title>Community</title>
+<style>
+body{background:#0b1220;color:#e2e8f0;font-family:system-ui,sans-serif;margin:0;padding:14px 14px 24px}
+a{color:#93c5fd;text-decoration:none}
+h2{margin:8px 0}
+.sub{color:#94a3b8;font-size:13px}
+#room{background:#162033;border-radius:16px;height:58vh;overflow-y:auto;padding:12px;margin-top:12px}
+.msg{margin:0 0 10px;font-size:15px;word-break:break-word}
+.msg b{color:#93c5fd}
+.when{color:#64748b;font-size:12px;margin-left:6px}
+input{width:100%;padding:12px;border-radius:8px;border:1px solid #334155;background:#0b1220;color:#fff;margin-top:10px}
+button{background:#3b82f6;color:#fff;border:none;padding:14px;border-radius:10px;width:100%;margin-top:8px;font-size:16px}
+button.secondary{background:#334155}
+</style></head><body>
+<a href="/dashboard">Back</a>
+<h2>Community</h2>
+<p class="sub">One room for logged-in players. Text only. Keep it clean. Admin can delete a message.</p>
+<div id="room"></div>
+<input id="text" maxlength="240" placeholder="Type a message">
+<button id="send">Send</button>
+<button id="sound" class="secondary">Sound on</button>
+<script>
+var ME = __ME__;
+var last = 0;
+var primed = false;
+var soundOn = localStorage.getItem('bebe-community-sound') !== 'off';
+var room = document.getElementById('room');
+var soundBtn = document.getElementById('sound');
+function paintSound(){ soundBtn.textContent = soundOn ? 'Sound on' : 'Sound off'; }
+paintSound();
+soundBtn.onclick = function(){
+  soundOn = !soundOn;
+  localStorage.setItem('bebe-community-sound', soundOn ? 'on' : 'off');
+  paintSound();
+};
+function beep(){
+  if (!soundOn) return;
+  try {
+    var ctx = new (window.AudioContext || window.webkitAudioContext)();
+    var o = ctx.createOscillator();
+    var g = ctx.createGain();
+    o.frequency.value = 880;
+    o.connect(g); g.connect(ctx.destination);
+    g.gain.setValueAtTime(0.05, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.12);
+    o.start(); o.stop(ctx.currentTime + 0.12);
+  } catch (e) {}
+}
+function add(m){
+  var line = document.createElement('div');
+  line.className = 'msg';
+  var who = document.createElement('b');
+  who.textContent = m.username;
+  line.appendChild(who);
+  line.appendChild(document.createTextNode(' ' + m.message));
+  var when = document.createElement('span');
+  when.className = 'when';
+  when.textContent = m.time || '';
+  line.appendChild(when);
+  room.appendChild(line);
+}
+async function pull(){
+  try {
+  var res = await fetch('/api/community?after=' + last);
+  var rows = await res.json();
+  if (!Array.isArray(rows)) { location.href = '/login'; return; }
+  if (!rows.length) { primed = true; return; }
+  var other = false;
+  rows.forEach(function(m){
+    if (m.id > last) last = m.id;
+    add(m);
+    if (m.username !== ME) other = true;
+  });
+  room.scrollTop = room.scrollHeight;
+  if (primed && other) beep();
+  primed = true;
+  } catch (e) {}
+}
+document.getElementById('send').onclick = async function(){
+  var input = document.getElementById('text');
+  var message = input.value.trim();
+  if (!message) return;
+  var res = await fetch('/api/community', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({message: message})});
+  var data = await res.json().catch(function(){ return {}; });
+  if (!res.ok) { alert(data.error || 'Could not send'); return; }
+  input.value = '';
+  pull();
+};
+document.getElementById('text').addEventListener('keydown', function(e){
+  if (e.key === 'Enter') document.getElementById('send').click();
+});
+pull();
+setInterval(function(){ if (document.visibilityState === 'visible') pull(); }, 4000);
+</script></body></html>'''
+    return page.replace('__ME__', me)
+
+@app.route('/api/community', methods=['GET', 'POST'])
+@login_required
+def community_api():
+    conn = get_db()
+    uid = session['user_id']
+    if request.method == 'POST':
+        me = conn.execute('SELECT muted FROM users WHERE id = ?', (uid,)).fetchone()
+        if me and (me['muted'] or 0):
+            conn.close()
+            return jsonify({'error': 'You are muted'}), 403
+        text = ' '.join((request.json or {}).get('message', '').replace('\n', ' ').split())
+        text = text[:240]
+        if not text:
+            conn.close()
+            return jsonify({'error': 'Type a message'}), 400
+        last = conn.execute('SELECT created_at FROM community_messages WHERE user_id = ? ORDER BY id DESC LIMIT 1', (uid,)).fetchone()
+        if last and last['created_at']:
+            try:
+                if (now_wat() - datetime.fromisoformat(last['created_at'])).total_seconds() < 4:
+                    conn.close()
+                    return jsonify({'error': 'Wait a few seconds'}), 429
+            except ValueError:
+                pass
+        conn.execute('INSERT INTO community_messages (user_id, message, created_at) VALUES (?, ?, ?)',
+                     (uid, text, now_wat().isoformat(timespec='seconds')))
+        conn.execute('''DELETE FROM community_messages WHERE id NOT IN
+                        (SELECT id FROM community_messages ORDER BY id DESC LIMIT 300)''')
+        conn.commit()
+        conn.close()
+        return jsonify({'ok': True})
+    try:
+        after = int(request.args.get('after') or 0)
+    except ValueError:
+        after = 0
+    if after:
+        rows = conn.execute('''SELECT c.id, c.message, c.created_at, u.username
+            FROM community_messages c JOIN users u ON c.user_id = u.id
+            WHERE c.id > ? ORDER BY c.id LIMIT 50''', (after,)).fetchall()
+    else:
+        rows = conn.execute('''SELECT c.id, c.message, c.created_at, u.username
+            FROM community_messages c JOIN users u ON c.user_id = u.id
+            ORDER BY c.id DESC LIMIT 50''').fetchall()
+        rows = list(reversed(rows))
+    conn.close()
+    out = []
+    for r in rows:
+        stamp = r['created_at'] or ''
+        out.append({'id': r['id'], 'username': r['username'], 'message': r['message'], 'time': stamp[11:16]})
+    return jsonify(out)
+
 @app.route('/rankings')
 def rankings_page():
     conn = get_db()
@@ -933,6 +1087,9 @@ def admin_dashboard():
     else:
         matches = conn.execute(match_sql + ' ORDER BY m.id DESC LIMIT 40').fetchall()
     disputes = [m for m in matches if m['status'] == 'disputed']
+    room = conn.execute('''SELECT c.id, c.message, c.created_at, u.username
+        FROM community_messages c JOIN users u ON c.user_id = u.id
+        ORDER BY c.id DESC LIMIT 30''').fetchall()
     conn.close()
     e = html.escape
     def score_form(m):
@@ -952,8 +1109,17 @@ def admin_dashboard():
             '</form></div>'
         ) % (m['id'], e(m['p1']), e(m['p2']), e(m['status'] or ''), s1, s2, shot, m['id'], e(m['p1']), s1, e(m['p2']), s2)
     page = ["<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width'><style>body{background:#0f172a;color:#e2e8f0;font-family:sans-serif;padding:16px}a{color:#93c5fd}input,button,select{padding:8px;margin:4px;background:#0b1220;color:#fff;border:1px solid #334155;border-radius:8px}button{background:#3b82f6;border:none} .box{background:#1e293b;padding:12px;border-radius:12px;margin:12px 0}p{color:#cbd5e1}</style></head><body>"]
-    page.append('<h2>Admin — %s</h2><p>%s</p><a href="/admin/logout">Logout</a> · <a href="/rankings">Last phase</a>' % (e(phase), e(end_label)))
+    page.append('<h2>Admin — %s</h2><p>%s</p><a href="/admin/logout">Logout</a> · <a href="/rankings">Last phase</a> · <a href="/community">Community</a>' % (e(phase), e(end_label)))
     page.append('<div class="box"><h3>Find a player or match</h3><form method="get"><input name="q" value="%s" placeholder="Name or match number"><button>Search</button></form></div>' % e(q))
+    page.append('<div class="box"><h3>Community</h3><p>Delete a message, or mute a username so they cannot post.</p>')
+    page.append('<form method="post" action="/admin/community/mute"><input name="username" placeholder="Username"><button name="muted" value="1">Mute</button><button name="muted" value="0">Unmute</button></form>')
+    if not room:
+        page.append('<p>No community messages yet.</p>')
+    for msg in reversed(room):
+        when = (msg['created_at'] or '')[11:16]
+        page.append('<form method="post" action="/admin/community/delete"><input type="hidden" name="id" value="%s"><b>%s</b> %s <span>%s</span> <button>Delete</button></form>' % (
+            msg['id'], e(msg['username']), e(msg['message']), e(when)))
+    page.append('</div>')
     page.append('<div class="box"><h3>Phase</h3>')
     page.append('<p>Nigeria time. When this hits zero, Find Match stops. Saved end: %s</p>' % e(end_value or 'not set'))
     page.append('<form method="post" action="/admin/set_end"><input name="phase_end" type="datetime-local" required><button>Save end time</button></form>')
@@ -1103,6 +1269,30 @@ def reset_phase():
     conn.execute("UPDATE matches SET status = 'archived' WHERE status IN ('pending', 'active', 'reported', 'disputed')")
     conn.execute("INSERT INTO settings (key, value) VALUES ('phase', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (name,))
     conn.execute("INSERT INTO settings (key, value) VALUES ('phase_end', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (end_raw,))
+    conn.commit()
+    conn.close()
+    return redirect(url_for('admin_dashboard'))
+
+@app.route('/admin/community/delete', methods=['POST'])
+@admin_required
+def admin_community_delete():
+    try:
+        msg_id = int(request.form.get('id') or 0)
+    except ValueError:
+        msg_id = 0
+    conn = get_db()
+    conn.execute('DELETE FROM community_messages WHERE id = ?', (msg_id,))
+    conn.commit()
+    conn.close()
+    return redirect(url_for('admin_dashboard'))
+
+@app.route('/admin/community/mute', methods=['POST'])
+@admin_required
+def admin_community_mute():
+    username = (request.form.get('username') or '').strip()
+    muted = 1 if request.form.get('muted') == '1' else 0
+    conn = get_db()
+    conn.execute('UPDATE users SET muted = ? WHERE username = ?', (muted, username))
     conn.commit()
     conn.close()
     return redirect(url_for('admin_dashboard'))

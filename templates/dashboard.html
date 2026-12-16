@@ -3,79 +3,95 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Dashboard - Bebe League</title>
-    <link rel="stylesheet" href="/static/style.css">
+    <title>Bebe League</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { background: #0f172a; color: #e2e8f0; font-family: system-ui, sans-serif; padding: 16px; }
+        .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+        .header a { color: #94a3b8; text-decoration: none; font-size: 14px; }
+        .player-card { background: #1e293b; border-radius: 16px; padding: 20px; text-align: center; margin-bottom: 20px; }
+        .username { font-size: 22px; font-weight: 700; }
+        .rating { font-size: 48px; font-weight: 800; color: #3b82f6; margin: 4px 0; }
+        .division { font-size: 16px; color: #94a3b8; }
+        .stats { margin-top: 12px; font-size: 14px; color: #cbd5e1; }
+        .stats span { margin: 0 8px; }
+        .actions { margin: 20px 0; }
+        button { background: #3b82f6; color: white; border: none; padding: 14px 20px; border-radius: 10px; font-size: 16px; width: 100%; margin: 6px 0; cursor: pointer; }
+        button.secondary { background: #334155; }
+        button.danger { background: #ef4444; }
+        #queueStatus, #matchPanel, #proceedPanel, #chatPanel { background: #1e293b; border-radius: 12px; padding: 16px; margin: 12px 0; display: none; }
+        .leaderboard-row { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #334155; }
+        .rank { width: 40px; font-weight: 700; color: #94a3b8; }
+        .name { flex: 1; }
+        .rating { width: 70px; text-align: right; color: #3b82f6; }
+        .chat-messages { height: 180px; overflow-y: auto; background: #0f172a; border-radius: 8px; padding: 10px; margin-bottom: 10px; font-size: 14px; }
+        .chat-message { margin: 6px 0; }
+        .chat-message.system { color: #94a3b8; font-style: italic; }
+        input, textarea { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: white; margin: 6px 0; }
+        .profile-section { background: #1e293b; border-radius: 12px; padding: 16px; margin-top: 20px; }
+        #countdown { text-align: center; color: #94a3b8; margin: 10px 0; font-size: 14px; }
+    </style>
 </head>
 <body>
-    <div class="app">
-        <header class="header">
-            <div class="logo">Bebe League</div>
-            <div class="user-info" id="userInfo"></div>
-            <a href="/logout" class="btn btn-small">Logout</a>
-        </header>
-        <main class="main">
-            <div class="player-card" id="playerCard"></div>
-            <div class="profile-edit" style="margin:16px 0;padding:16px;background:#1e293b;border-radius:8px;">
-                <h4 style="margin:0 0 10px;">Profile</h4>
-                <input type="text" id="socialX" placeholder="X / Twitter handle" style="width:100%;padding:8px;margin:4px 0;background:#0f172a;color:#fff;border:1px solid #334155;border-radius:4px;">
-                <input type="text" id="socialDiscord" placeholder="Discord" style="width:100%;padding:8px;margin:4px 0;background:#0f172a;color:#fff;border:1px solid #334155;border-radius:4px;">
-                <button id="saveProfileBtn" class="btn btn-primary" style="margin-top:8px;">Save Profile</button>
-            </div>
-            <div id="countdown" style="text-align:center;font-size:18px;margin:12px 0;color:#60a5fa;"></div>
-            <div id="leagueClosed" style="display:none;background:#7f1d1d;color:#fecaca;padding:12px;border-radius:8px;margin:12px 0;">
-                League is currently closed.
-            </div>
-            <div class="actions">
-                <button id="queueBtn" class="btn btn-primary btn-large">Find Match</button>
-                <button id="leaveBtn" class="btn btn-secondary btn-large" style="display:none">Leave Queue</button>
-            </div>
-            <div id="queueStatus" class="queue-status" style="display:none">
-                <div class="spinner"></div>
-                <p>Searching for opponent...</p>
-                <p class="tip" id="tipText"></p>
-            </div>
-            <div id="matchPanel" class="match-panel" style="display:none">
-                <div id="proceedPanel" style="display:none">
-                    <h3>Opponent Found</h3>
-                    <p>Do you want to proceed?</p>
-                    <div class="timer" id="proceedTimer">6</div>
-                    <button id="proceedBtn" class="btn btn-primary">Proceed</button>
-                </div>
-                <div id="chatPanel" style="display:none">
-                    <div class="match-header">
-                        <h3>Match Room</h3>
-                        <div class="match-timer" id="matchTimer">20:00</div>
-                    </div>
-                    <div id="codeNotice" class="code-notice"></div><div style="background:#7f1d1d;color:#fecaca;padding:12px;border-radius:8px;margin:12px 0;font-size:14px;">
-    <strong>Official Match:</strong> This is treated as an official match. If a player disconnects due to network issues, the match will be awarded based on the final eFootball result, regardless of the scoreline.
-</div>
-                    <div style="background:#1e293b;padding:12px;border-radius:8px;margin:12px 0;font-size:14px;color:#94a3b8;">
-                        <strong>Match Rules:</strong> 6-minute match · Form: Excellent · No Smart Assist · No Extra Time · No Penalties<br>
-                        You have 20 minutes to finish the match.
-                    </div>
-                    <div class="chat-messages" id="chatMessages"></div>
-                    <div class="chat-input">
-                        <input type="text" id="chatInput" placeholder="Type message...">
-                        <button id="sendBtn" class="btn btn-primary">Send</button>
-                    </div>
-                    <div class="result-form" style="margin-top:16px;padding:16px;background:#1e293b;border-radius:8px;">
-                        <h4 style="margin:0 0 12px;">Submit Result</h4>
-                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
-                            <input type="number" id="score1" placeholder="Your Score" min="0" style="width:90px;padding:8px;background:#0f172a;color:#fff;border:1px solid #334155;border-radius:4px;">
-                            <span>-</span>
-                            <input type="number" id="score2" placeholder="Opponent" min="0" style="width:90px;padding:8px;background:#0f172a;color:#fff;border:1px solid #334155;border-radius:4px;">
-                        </div>
-                        <input type="file" id="screenshot" accept="image/*" style="margin-bottom:10px;color:#e2e8f0;">
-                        <button id="submitResultBtn" class="btn btn-primary">Submit Result</button> <button id="disputeBtn" class="btn" style="background:#7f1d1d;margin-left:8px;">Dispute</button>
-                    </div>
-                </div>
-            </div>
-            <div class="leaderboard-section">
-                <h3>Leaderboard</h3>
-                <div id="leaderboard" class="leaderboard"></div>
-            </div>
-        </main>
+    <div class="header">
+        <div id="userInfo">Loading...</div>
+        <a href="/logout">Logout</a>
     </div>
+
+    <div id="countdown"></div>
+
+    <div class="player-card" id="playerCard">
+        Loading...
+    </div>
+
+    <div class="actions">
+        <button id="queueBtn">Find Match</button>
+        <button id="leaveBtn" class="secondary" style="display:none;">Leave Queue</button>
+    </div>
+
+    <div id="queueStatus">
+        Searching for opponent...
+    </div>
+
+    <div id="matchPanel">
+        <div id="proceedPanel">
+            <h3>Match Found</h3>
+            <p>Opponent matched. Do you want to proceed?</p>
+            <p>Time left: <span id="proceedTimer">10</span>s</p>
+            <button id="proceedBtn">Proceed</button>
+        </div>
+
+        <div id="chatPanel">
+            <h3>Match Chat</h3>
+            <p id="codeNotice"></p>
+            <p>Time left: <span id="matchTimer">20:00</span></p>
+            <div class="chat-messages" id="chatMessages"></div>
+            <input id="chatInput" placeholder="Type message or paste code...">
+            <button id="sendBtn">Send</button>
+
+            <div style="margin-top:16px;">
+                <h4>Submit Result</h4>
+                <input id="score1" type="number" placeholder="Your score" min="0">
+                <input id="score2" type="number" placeholder="Opponent score" min="0">
+                <button id="submitResultBtn">Submit Result</button>
+            </div>
+
+            <button id="forfeitBtn" class="danger" style="margin-top:10px;">Forfeit Match</button>
+        </div>
+    </div>
+
+    <div class="profile-section">
+        <h3>Profile</h3>
+        <input id="socialX" placeholder="X / Twitter handle (optional)">
+        <input id="socialDiscord" placeholder="Discord username (optional)">
+        <button id="saveProfileBtn">Save Profile</button>
+    </div>
+
+    <div style="margin-top:30px;">
+        <h3>Leaderboard</h3>
+        <div id="leaderboard"></div>
+    </div>
+
     <script src="/static/app.js"></script>
 </body>
 </html>

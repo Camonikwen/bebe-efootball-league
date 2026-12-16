@@ -374,3 +374,30 @@ def upload_screenshot(match_id):
     conn.commit()
     conn.close()
     return jsonify({'success': True, 'filename': filename})
+
+
+def check_timeouts():
+    conn = get_db()
+    now = datetime.now().isoformat()
+    # Null matches that exceeded 20 minutes
+    conn.execute("UPDATE matches SET status = 'null' WHERE status = 'active' AND match_deadline < ?", (now,))
+    conn.commit()
+    conn.close()
+
+@app.before_request
+def before_request():
+    if random.random() < 0.1:  # occasional check
+        check_timeouts()
+
+
+@app.route('/api/match/<int:match_id>/auto-confirm', methods=['POST'])
+@login_required
+def auto_confirm(match_id):
+    # Placeholder: in a full version this would check if 2 minutes passed with no response
+    conn = get_db()
+    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    if match and match['status'] == 'active':
+        conn.execute("UPDATE matches SET status = 'completed', confirmed_at = CURRENT_TIMESTAMP WHERE id = ?", (match_id,))
+        conn.commit()
+    conn.close()
+    return jsonify({'success': True})

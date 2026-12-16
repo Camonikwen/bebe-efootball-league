@@ -7,6 +7,15 @@ var lastMsgId = 0;
 var audioOn = false;
 var sounds = {};
 
+function say(text) {
+    var node = document.getElementById('toast');
+    if (!node) return;
+    node.textContent = text;
+    node.classList.remove('hidden');
+    clearTimeout(say.timer);
+    say.timer = setTimeout(function () { node.classList.add('hidden'); }, 3500);
+}
+
 function unlockAudio() {
     if (audioOn) return;
     audioOn = true;
@@ -256,19 +265,15 @@ function showMatch(match) {
     document.getElementById('leaveBtn').classList.add('hidden');
     document.getElementById('queueStatus').classList.add('hidden');
     document.getElementById('matchPanel').classList.remove('hidden');
-    var pending = match.status === 'pending';
+    var pending = match.status === 'pending' && !match.both_ready;
     document.getElementById('proceedPanel').classList.toggle('hidden', !pending);
     document.getElementById('livePanel').classList.toggle('hidden', pending);
     if (pending) {
         document.getElementById('proceedTimer').textContent = String(match.proceed_left);
         var note = document.getElementById('proceedNote');
         var label = document.getElementById('proceedTimeLabel');
-        if (note) {
-            note.textContent = match.clock_started
-                ? 'Their name and rating stay hidden until you press Proceed.'
-                : 'Opponent found. Waiting for their phone to catch up. The 15 seconds start when it does.';
-        }
-        if (label) label.textContent = match.clock_started ? 'Time left to press Proceed' : 'Connecting';
+        if (note) note.textContent = 'Their name and rating stay hidden until you press Proceed. You have 45 seconds.';
+        if (label) label.textContent = 'Time left to press Proceed';
         document.getElementById('beforeProceed').classList.toggle('hidden', !!match.you_ready);
         document.getElementById('afterProceed').classList.toggle('hidden', !match.you_ready);
         if (match.you_ready && match.opponent) fillOpponent(match, 'peekBox');
@@ -346,7 +351,7 @@ async function checkQueue() {
         if (data.notices && data.notices.length) {
             data.notices.forEach(function (note) {
                 if (note.indexOf('confirmed') !== -1 || note.indexOf('voided') !== -1) playSound('result');
-                alert(note);
+                say(note);
             });
             loadUser();
             loadHistory();
@@ -388,7 +393,7 @@ async function saveSocial(silent) {
     var data = {};
     try { data = await res.json(); } catch (err) {}
     if (!res.ok) {
-        if (!silent) alert(data.error || 'X or TikTok needs 2 letters. WhatsApp needs 8 digits.');
+        if (!silent) say(data.error || 'X or TikTok needs 2 letters. WhatsApp needs 8 digits.');
         return data;
     }
     meHasSocial = true;
@@ -407,12 +412,18 @@ document.getElementById('queueBtn').onclick = async function () {
     var res = await fetch('/api/queue', { method: 'POST' });
     var data = {};
     try { data = await res.json(); } catch (err) {}
+    if (!res.ok && !data.match) {
+        await new Promise(function (r) { setTimeout(r, 700); });
+        res = await fetch('/api/queue', { method: 'POST' });
+        data = {};
+        try { data = await res.json(); } catch (err) {}
+    }
     if (!res.ok) {
         if (data.match) {
             showMatch(data.match);
             return;
         }
-        alert(data.error || 'Could not queue. Wait a few seconds and press Find Match again.');
+        say(data.error || 'Could not queue. Wait a few seconds and press Find Match again.');
         return;
     }
     if (data.match) showMatch(data.match);
@@ -438,13 +449,12 @@ document.getElementById('proceedBtn').onclick = async function () {
     try { data = await res.json(); } catch (err) {}
     btn.disabled = false;
     btn.textContent = 'Proceed';
-    if (!res.ok) {
-        alert(data.error || 'Too late. You are back in the lobby.');
-        checkQueue();
+    if (data.match) {
+        showMatch(data.match);
         return;
     }
-    if (data.match) showMatch(data.match);
-    else checkQueue();
+    say(data.error || 'Could not lock in. Press Proceed again.');
+    checkQueue();
 };
 
 document.getElementById('cancelBtn').onclick = async function () {
@@ -455,9 +465,9 @@ document.getElementById('cancelBtn').onclick = async function () {
     var data = {};
     try { data = await res.json(); } catch (err) {}
     btn.disabled = false;
-    if (!res.ok) {
-        alert(data.error || 'Could not cancel');
-        checkQueue();
+    if (data.match) {
+        showMatch(data.match);
+        btn.disabled = false;
         return;
     }
     currentMatch = null;
@@ -492,10 +502,10 @@ document.getElementById('submitResultBtn').onclick = async function () {
     var res = await fetch('/api/match/' + currentMatch.id + '/result', { method: 'POST', body: body });
     if (res.ok) {
         playSound('result');
-        alert('Result posted. Opponent has 2 minutes to agree or dispute.');
+        say('Result posted. Opponent has 2 minutes to agree or dispute.');
         checkQueue();
     } else {
-        alert('Could not post the result');
+        say('Could not post the result');
     }
 };
 
@@ -504,7 +514,7 @@ document.getElementById('agreeBtn').onclick = async function () {
     var res = await fetch('/api/match/' + currentMatch.id + '/agree', { method: 'POST' });
     if (res.ok) {
         playSound('result');
-        alert('Score agreed. Ratings updated.');
+        say('Score agreed. Ratings updated.');
         loadUser();
         loadHistory();
         loadLeaderboard();
@@ -516,7 +526,7 @@ document.getElementById('disputeBtn').onclick = async function () {
     if (!currentMatch) return;
     var res = await fetch('/api/match/' + currentMatch.id + '/dispute', { method: 'POST' });
     if (res.ok) {
-        alert('Disputed. Admin will set the score. Ratings stay on hold.');
+        say('Disputed. Admin will set the score. Ratings stay on hold.');
         checkQueue();
     }
 };
@@ -527,7 +537,7 @@ document.getElementById('forfeitBtn').onclick = async function () {
     var res = await fetch('/api/match/' + currentMatch.id + '/forfeit', { method: 'POST' });
     if (res.ok) {
         playSound('result');
-        alert('Opponent awarded the win.');
+        say('Opponent awarded the win.');
         loadUser();
         loadHistory();
         checkQueue();
@@ -537,7 +547,7 @@ document.getElementById('forfeitBtn').onclick = async function () {
 document.getElementById('saveProfileBtn').onclick = async function () {
     var data = await saveSocial(false);
     if (!data || !data.success) return;
-    alert('Socials saved. Other players can see them.');
+    say('Socials saved. Other players can see them.');
     loadUser();
     loadLeaderboard();
 };
@@ -545,17 +555,17 @@ document.getElementById('saveProfileBtn').onclick = async function () {
 document.getElementById('saveSquadBtn').onclick = async function () {
     var file = document.getElementById('squadFile').files[0];
     if (!file) {
-        alert('Choose a squad screenshot first');
+        say('Choose a squad screenshot first');
         return;
     }
     var body = new FormData();
     body.append('squad', file);
     var res = await fetch('/api/squad', { method: 'POST', body: body });
     if (res.ok) {
-        alert('Squad uploaded');
+        say('Squad uploaded');
         loadUser();
     } else {
-        alert('Upload a png or jpg');
+        say('Upload a png or jpg');
     }
 };
 

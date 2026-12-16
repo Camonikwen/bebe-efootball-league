@@ -78,7 +78,7 @@ async function loadUser() {
     var waDigits = String(user.social_whatsapp || '').replace(/\D/g, '');
     meHasSocial = (user.social_x || '').length >= 2 || (user.social_tiktok || '').length >= 2 || waDigits.length >= 8;
     if (!meHasSocial) {
-        card.appendChild(el('div', 'warn', 'Add at least one social below and save it before you can find a match.'));
+        card.appendChild(el('div', 'warn', 'Add an X name, TikTok name, or WhatsApp number in the profile box, then press Find Match.'));
     }
     var preview = document.getElementById('squadPreview');
     if (user.squad) {
@@ -354,17 +354,63 @@ async function rotateTip() {
     } catch (err) {}
 }
 
+function currentSocial() {
+    return {
+        social_x: document.getElementById('socialX').value.trim(),
+        social_tiktok: document.getElementById('socialTiktok').value.trim(),
+        social_whatsapp: document.getElementById('socialWhatsapp').value.trim()
+    };
+}
+
+function socialLooksValid(s) {
+    var x = (s.social_x || '').replace(/^@+/, '').replace(/[^A-Za-z0-9._]/g, '');
+    var t = (s.social_tiktok || '').replace(/^@+/, '').replace(/[^A-Za-z0-9._]/g, '');
+    var d = (s.social_whatsapp || '').replace(/\D/g, '');
+    return x.length >= 2 || t.length >= 2 || d.length >= 8;
+}
+
+async function saveSocial(silent) {
+    var res = await fetch('/api/profile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(currentSocial())
+    });
+    var data = {};
+    try { data = await res.json(); } catch (err) {}
+    if (!res.ok) {
+        if (!silent) alert(data.error || 'X or TikTok needs 2 letters. WhatsApp needs 8 digits.');
+        return data;
+    }
+    meHasSocial = true;
+    if (data.social_x !== undefined) document.getElementById('socialX').value = data.social_x || '';
+    if (data.social_tiktok !== undefined) document.getElementById('socialTiktok').value = data.social_tiktok || '';
+    if (data.social_whatsapp !== undefined) document.getElementById('socialWhatsapp').value = data.social_whatsapp || '';
+    return data;
+}
+
 document.getElementById('queueBtn').onclick = async function () {
     unlockAudio();
-    if (!meHasSocial) {
-        alert('Add at least one social and press Save socials first. X, TikTok, or WhatsApp.');
+    var typed = currentSocial();
+    var hasTyped = typed.social_x || typed.social_tiktok || typed.social_whatsapp;
+    if (hasTyped) {
+        var saved = await saveSocial(true);
+        if (!saved || saved.error || !saved.success) {
+            alert((saved && saved.error) || 'X or TikTok needs 2 letters. WhatsApp needs 8 digits.');
+            document.getElementById('socialX').scrollIntoView({ behavior: 'smooth', block: 'center' });
+            return;
+        }
+    }
+    if (!meHasSocial && !socialLooksValid(typed)) {
+        alert('Add an X name, TikTok name, or WhatsApp number first.');
         document.getElementById('socialX').scrollIntoView({ behavior: 'smooth', block: 'center' });
         return;
     }
     var res = await fetch('/api/queue', { method: 'POST' });
     if (!res.ok) {
-        var data = await res.json();
+        var data = {};
+        try { data = await res.json(); } catch (err) {}
         alert(data.error || 'Could not queue');
+        return;
     }
     checkQueue();
 };
@@ -452,21 +498,8 @@ document.getElementById('forfeitBtn').onclick = async function () {
 };
 
 document.getElementById('saveProfileBtn').onclick = async function () {
-    var res = await fetch('/api/profile', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            social_x: document.getElementById('socialX').value.trim(),
-            social_tiktok: document.getElementById('socialTiktok').value.trim(),
-            social_whatsapp: document.getElementById('socialWhatsapp').value.trim()
-        })
-    });
-    var data = {};
-    try { data = await res.json(); } catch (err) {}
-    if (!res.ok) {
-        alert(data.error || 'Add at least one social.');
-        return;
-    }
+    var data = await saveSocial(false);
+    if (!data || !data.success) return;
     alert('Socials saved. Other players can see them.');
     loadUser();
     loadLeaderboard();

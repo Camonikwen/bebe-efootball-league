@@ -413,6 +413,7 @@ def match_payload(conn, match, uid):
         opp_squad = match['p1_squad']
         my_rating = match['p2_rating']
         your_score, opp_score = match['score2'], match['score1']
+    opp_id = match['player2_id'] if is_p1 else match['player1_id']
     you_send = my_rating > opp_rating or (my_rating == opp_rating and (is_p1))
     if my_rating == opp_rating:
         you_send = match['player1_id'] == uid
@@ -428,6 +429,8 @@ def match_payload(conn, match, uid):
         'opponent_tiktok': opp_tiktok or '',
         'opponent_whatsapp': opp_whatsapp or '',
         'opponent_squad': ('/media/' + opp_squad) if opp_squad else '',
+        'opponent_badges': user_badges(conn, opp_id),
+        'your_badges': user_badges(conn, uid),
         'you_send_code': you_send,
         'your_score': your_score,
         'opp_score': opp_score,

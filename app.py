@@ -90,6 +90,10 @@ def init_db():
         ('applied', 'INTEGER DEFAULT 0'),
     ):
         add_col(conn, 'matches', col, decl)
+    add_col(conn, 'queue', 'priority', 'INTEGER DEFAULT 0')
+    conn.execute('''CREATE TABLE IF NOT EXISTS pair_skips (
+        user_id INTEGER, skip_id INTEGER, until_at TEXT,
+        PRIMARY KEY (user_id, skip_id))''')
     conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('phase', 'Phase 1')")
     conn.commit()
     conn.close()
@@ -272,14 +276,27 @@ def sweep(conn):
     for m in pending:
         deadline = m['proceed_deadline']
         if not deadline:
+            conn.execute("UPDATE matches SET status = 'cancelled' WHERE id = ? AND status = 'pending'", (m['id'],))
+            notify(conn, m['player1_id'], 'No proceed. You are back in the lobby. No points lost.')
+            notify(conn, m['player2_id'], 'No proceed. You are back in the lobby. No points lost.')
             continue
         try:
             due = datetime.fromisoformat(deadline)
         except ValueError:
+            conn.execute("UPDATE matches SET status = 'cancelled' WHERE id = ? AND status = 'pending'", (m['id'],))
             continue
         if now < due:
             continue
-        if (m['player1_ready'] or 0) and (m['player2_ready'] or 0):
+        ready1 = m['player1_ready'] or 0
+        ready2 = m['player2_ready'] or 0
+        if ready1 and ready2:
+            started = (datetime.now() + timedelta(minutes=20)).isoformat(timespec='seconds')
+            changed = conn.execute(
+                "UPDATE matches SET status = 'active', match_deadline = ? WHERE id = ? AND status = 'pending'",
+                (started, m['id'])).rowcount
+            if changed:
+                conn.execute('INSERT INTO chat_messages (match_id, user_id, message, is_system) VALUES (?, ?, ?, 1)',
+                             (m['id'], m['player1_id'], 'Both players proceeded. You have 20 minutes. The higher-rated player sends the Friend Match code.'))
             continue
         conn.execute("UPDATE matches SET status = 'cancelled' WHERE id = ? AND status = 'pending'", (m['id'],))
         notify(conn, m['player1_id'], 'No proceed. You are back in the lobby. No points lost.')
@@ -609,6 +626,58 @@ def api_history():
     conn.close()
     return jsonify(rows)
 
+PROCEED_SECONDS = 15
+
+def requeue(conn, uid, priority=0):
+    conn.execute('INSERT OR REPLACE INTO queue (user_id, joined_at, priority) VALUES (?, CURRENT_TIMESTAMP, ?)', (uid, priority))
+
+def remember_skip(conn, a, b):
+    until = (datetime.now() + timedelta(minutes=2)).isoformat(timespec='seconds')
+    conn.execute('INSERT OR REPLACE INTO pair_skips (user_id, skip_id, until_at) VALUES (?, ?, ?)', (a, b, until))
+    conn.execute('INSERT OR REPLACE INTO pair_skips (user_id, skip_id, until_at) VALUES (?, ?, ?)', (b, a, until))
+
+def is_skipped(conn, a, b):
+    now = datetime.now().isoformat(timespec='seconds')
+    row = conn.execute('SELECT 1 FROM pair_skips WHERE user_id = ? AND skip_id = ? AND until_at > ?', (a, b, now)).fetchone()
+    return row is not None
+
+def try_pair(conn, uid):
+    if open_match_for(conn, uid):
+        return None
+    me = conn.execute('SELECT rating FROM users WHERE id = ?', (uid,)).fetchone()
+    if not me or not conn.execute('SELECT 1 FROM queue WHERE user_id = ?', (uid,)).fetchone():
+        return None
+    candidates = conn.execute('''SELECT q.user_id, q.priority, u.rating FROM queue q
+        JOIN users u ON u.id = q.user_id WHERE q.user_id != ?''', (uid,)).fetchall()
+    usable = []
+    for row in candidates:
+        other = row['user_id']
+        if open_match_for(conn, other) or is_skipped(conn, uid, other):
+            continue
+        usable.append(row)
+    if not usable:
+        return None
+    opp = min(usable, key=lambda r: (-(r['priority'] or 0), abs(r['rating'] - me['rating']), r['user_id']))
+    opp_id = opp['user_id']
+    conn.execute('DELETE FROM queue WHERE user_id IN (?, ?)', (uid, opp_id))
+    proceed_deadline = (datetime.now() + timedelta(seconds=PROCEED_SECONDS)).isoformat(timespec='seconds')
+    conn.execute('''INSERT INTO matches
+        (player1_id, player2_id, status, proceed_deadline, player1_ready, player2_ready)
+        VALUES (?, ?, 'pending', ?, 0, 0)''', (uid, opp_id, proceed_deadline))
+    return opp_id
+
+def release_to_search(conn, uid, other, cancelled_by):
+    remember_skip(conn, cancelled_by, other)
+    requeue(conn, other, 1)
+    requeue(conn, cancelled_by, 0)
+    try_pair(conn, other)
+    if open_match_for(conn, other):
+        notify(conn, other, 'Opponent cancelled. A new opponent is ready. Press Proceed.')
+    else:
+        notify(conn, other, 'Opponent cancelled. Searching for another player.')
+    if not open_match_for(conn, cancelled_by):
+        try_pair(conn, cancelled_by)
+
 @app.route('/api/queue', methods=['POST', 'DELETE'])
 @login_required
 def queue():
@@ -622,29 +691,21 @@ def queue():
         return jsonify({'success': True})
     existing = open_match_for(conn, uid)
     if existing:
+        payload = match_payload(conn, existing, uid)
         conn.commit()
         conn.close()
-        return jsonify({'error': 'You already have a match'}), 400
+        return jsonify({'error': 'You already have a match', 'match': payload}), 400
     if not is_league_open(conn):
         conn.close()
         return jsonify({'error': 'Phase ended. Matchmaking is closed.'}), 400
     me = conn.execute('SELECT rating FROM users WHERE id = ?', (uid,)).fetchone()
+    if not me:
+        conn.close()
+        return jsonify({'error': 'Account missing'}), 400
     conn.execute("DELETE FROM queue WHERE joined_at < datetime('now', '-5 minutes')")
-    conn.execute('INSERT OR REPLACE INTO queue (user_id, joined_at) VALUES (?, CURRENT_TIMESTAMP)', (uid,))
-    candidates = conn.execute('''SELECT q.user_id, u.rating FROM queue q
-        JOIN users u ON u.id = q.user_id WHERE q.user_id != ?''', (uid,)).fetchall()
+    requeue(conn, uid)
+    try_pair(conn, uid)
     conn.commit()
-    if candidates:
-        opp = min(candidates, key=lambda r: (abs(r['rating'] - me['rating']), r['user_id']))
-        opp_id = opp['user_id']
-        busy = open_match_for(conn, opp_id)
-        if not busy:
-            conn.execute('DELETE FROM queue WHERE user_id IN (?, ?)', (uid, opp_id))
-            proceed_deadline = (datetime.now() + timedelta(seconds=10)).isoformat(timespec='seconds')
-            conn.execute('''INSERT INTO matches
-                (player1_id, player2_id, status, proceed_deadline, player1_ready, player2_ready)
-                VALUES (?, ?, 'pending', ?, 0, 0)''', (uid, opp_id, proceed_deadline))
-            conn.commit()
     conn.close()
     return jsonify({'success': True})
 
@@ -689,6 +750,39 @@ def proceed_match(match_id):
         conn.execute("UPDATE matches SET status = 'active', match_deadline = ? WHERE id = ?", (deadline, match_id))
         conn.execute('INSERT INTO chat_messages (match_id, user_id, message, is_system) VALUES (?, ?, ?, 1)',
                      (match_id, match['player1_id'], 'Both players proceeded. You have 20 minutes. The higher-rated player sends the Friend Match code.'))
+    conn.commit()
+    match = open_match_for(conn, uid)
+    payload = match_payload(conn, match, uid) if match else None
+    conn.close()
+    return jsonify({'success': True, 'match': payload})
+
+@app.route('/api/match/<int:match_id>/cancel', methods=['POST'])
+@login_required
+def cancel_pending(match_id):
+    conn = get_db()
+    sweep(conn)
+    uid = session['user_id']
+    match = conn.execute('SELECT * FROM matches WHERE id = ?', (match_id,)).fetchone()
+    if not match or uid not in (match['player1_id'], match['player2_id']):
+        conn.close()
+        return jsonify({'error': 'Not your match'}), 403
+    if match['status'] != 'pending':
+        if match['status'] == 'cancelled' and not open_match_for(conn, uid):
+            requeue(conn, uid)
+            try_pair(conn, uid)
+            conn.commit()
+            conn.close()
+            return jsonify({'success': True})
+        conn.commit()
+        conn.close()
+        return jsonify({'error': 'Too late. Both players already proceeded.'}), 400
+    other = match['player2_id'] if uid == match['player1_id'] else match['player1_id']
+    changed = conn.execute("UPDATE matches SET status = 'cancelled' WHERE id = ? AND status = 'pending'", (match_id,)).rowcount
+    if not changed:
+        conn.commit()
+        conn.close()
+        return jsonify({'error': 'Match already moved on'}), 400
+    release_to_search(conn, uid, other, uid)
     conn.commit()
     conn.close()
     return jsonify({'success': True})
